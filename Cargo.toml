@@ -1,0 +1,20 @@
+﻿[package]
+name = "gbosd"
+version = "0.1.0"
+edition = "2024"
+description = "Control Gigabyte monitors (M27Q and others) over their USB hub: an open replacement for OSD Sidekick"
+license = "MIT"
+repository = "https://github.com/PRabahy/gbosd"
+keywords = ["monitor", "ddc", "gigabyte", "kvm", "osd"]
+categories = ["hardware-support", "command-line-utilities"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+thiserror = "2.0.21"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[target."cfg(not(windows))".dependencies]
+rusb = "0.9.4"

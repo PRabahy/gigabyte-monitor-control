@@ -1,0 +1,87 @@
+# gbosd
+
+Control Gigabyte monitors from the command line, over the monitor's own USB hub: brightness,
+picture modes, overdrive, overlays, input switching, the KVM and more. It's an open, scriptable
+replacement for Gigabyte's OSD Sidekick.
+
+**Status:** early. Tested on one **M27Q** (Novatek build, firmware F08) on Windows 11. Other
+Gigabyte models that use the same VIA Labs USB bridge (`2109:8883`) will probably work. Linux and
+macOS support compiles but is untested.
+
+## How it works
+
+Gigabyte monitors with a USB hub have a VIA Labs "billboard" device (`2109:8883`) that tunnels
+standard DDC/CI frames to the monitor's scaler through USB vendor control transfers. OSD Sidekick
+uses that channel, and so does gbosd. It works over any video cable (no GPU DDC needed) as long as
+the monitor's USB upstream cable goes to the computer.
+
+The full reverse-engineered protocol, the live test log and the M27Q's supported settings are in
+[docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Requirements
+
+- **Windows:** the bridge must use the libusb-win32 driver (`libusb0.sys`). Installing OSD
+  Sidekick sets this up. gbosd talks to the driver directly (no DLL needed) and can run alongside
+  Sidekick.
+- **Linux / macOS:** libusb-1.0 and permission to open the device (e.g. a udev rule for
+  `2109:8883`). Untested.
+
+## Build
+
+```
+cargo build --release
+```
+
+## Usage
+
+```
+gbosd devices                    # list bridges
+gbosd info                       # model and firmware
+gbosd features                   # every setting gbosd knows by name
+gbosd get                        # read all of them
+gbosd get brightness overdrive
+gbosd set brightness 70
+gbosd set picture-mode fps
+gbosd set input dp --yes         # blanks the screen while switching
+gbosd caps                       # DDC/CI capabilities string
+gbosd scan --csv e0.csv          # which Gigabyte E0 sub-commands this firmware handles (read-only)
+```
+
+Every `set` reads the value back and reports what the monitor actually stored. If a write is
+dropped, gbosd resends it once.
+
+### Safety
+
+- `set kvm` moves the monitor's USB hub (keyboard, mouse **and gbosd's control channel**) to the
+  other computer. This computer cannot switch it back; you have to use the monitor's KVM button.
+  gbosd asks for `--yes` before doing it.
+- gbosd never sends the firmware-update entry command (`E0 54`) or the other undocumented
+  sub-commands listed in `features::E0_NEVER_TOUCH`.
+- When the screen is in power-saving standby the monitor answers with corrupt data. gbosd detects
+  this from the checksum and reports it instead of guessing.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/ddc.rs` | DDC/CI frame building and reply parsing |
+| `src/usb.rs` | Control transfers: libusb-win32 driver (Windows), rusb (others) |
+| `src/monitor.rs` | `Monitor`: busy retries, timing, verified writes, capabilities |
+| `src/features.rs` | Named settings with codes, value names and safety classes |
+| `src/main.rs` | The `gbosd` CLI |
+| `docs/` | Protocol spec and raw research output |
+| `research/powershell/` | The original PowerShell probes used to confirm the protocol |
+
+## Prior art
+
+[P403n1x87/m27q](https://github.com/P403n1x87/m27q), [kelvie/gbmonctl](https://github.com/kelvie/gbmonctl)
+and [WildFireFlum/gbmonitor](https://github.com/WildFireFlum/gbmonitor) found the same USB channel
+earlier. gbosd adds the full `E0` command map, the KVM, verified writes and Windows support that
+doesn't need Gigabyte's DLLs.
+
+## Legal
+
+This is an independent project, not affiliated with or endorsed by GIGABYTE. It contains no
+Gigabyte code or binaries. The protocol was worked out for interoperability.
+
+MIT licensed.
