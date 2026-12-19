@@ -102,7 +102,8 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// PawnIO's install folder, as its documentation says to find it.
+    /// PawnIO's install folder, from its uninstall key as its documentation says. No fallback to
+    /// environment variables: the app may run elevated, and a user can change those.
     fn install_dir() -> Option<String> {
         let mut buf = [0u16; 520];
         let mut size = (buf.len() * 2) as u32;
@@ -117,11 +118,11 @@ mod imp {
                 &mut size,
             )
         } == 0;
-        if ok {
-            let n = (size as usize / 2).saturating_sub(1);
-            return Some(String::from_utf16_lossy(&buf[..n]));
+        if !ok {
+            return None;
         }
-        std::env::var("ProgramFiles").ok().map(|p| format!(r"{p}\PawnIO"))
+        let n = (size as usize / 2).saturating_sub(1);
+        Some(String::from_utf16_lossy(&buf[..n]))
     }
 
     impl CpuTemp {

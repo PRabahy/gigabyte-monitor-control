@@ -58,7 +58,18 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    let options = eframe::NativeOptions {
+    // The app may run as administrator (for CPU temperature), so never load DLLs from PATH or
+    // the working directory: only the app's folder, System32 and explicit full paths.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+        };
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    // `--background`: start in the tray without opening the panel (used by the logon task).
+    let background = std::env::args().any(|a| a == "--background");
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gigabyte Monitor Control")
             .with_inner_size([340.0, 640.0])
@@ -68,10 +79,15 @@ fn main() -> eframe::Result {
             .with_taskbar(false),
         ..Default::default()
     };
+    if background {
+        // eframe always shows the window after its first frame; do that off-screen, and
+        // `logic` hides it right after. Opening it from the tray moves it into place.
+        options.viewport = options.viewport.with_position([-32000.0, -32000.0]);
+    }
     eframe::run_native(
         "gigabyte-monitor-control",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)?))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, background)?))),
     )
 }
 
@@ -126,10 +142,21 @@ struct App {
     readings: Vec<(Stat, Option<i32>)>,
     /// Whether the startup check "overlay already on, so start feeding" has happened.
     feed_autostart_checked: bool,
+    /// Started with `--background` (at logon): keep the panel closed until asked.
+    background: bool,
+    background_hidden: bool,
+    /// Until the monitor has told us whether its dashboard is on, ask again at this time (it
+    /// may be asleep or on the other KVM input when the app starts).
+    autostart_retry: Instant,
 }
 
+const AUTOSTART_RETRY: Duration = Duration::from_secs(15);
+
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        background: bool,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let ctx = cc.egui_ctx.clone();
 
         let menu = Menu::new();
@@ -188,6 +215,9 @@ impl App {
             feed_note: None,
             readings: Vec::new(),
             feed_autostart_checked: false,
+            background,
+            background_hidden: false,
+            autostart_retry: Instant::now() + AUTOSTART_RETRY,
         };
         app.read_all();
         Ok(app)
@@ -513,14 +543,36 @@ fn pretty(s: &str) -> String {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // `--background`: eframe shows the window once it has painted (after a frame or two);
+        // hide it the moment it becomes visible.
+        if self.background && !self.background_hidden {
+            match self.hwnd {
+                Some(h) if win::is_visible(h) => {
+                    win::hide(h);
+                    self.background_hidden = true;
+                }
+                Some(_) => ctx.request_repaint(),
+                None => self.background_hidden = true,
+            }
+        }
         self.handle_events();
+        if !self.feed_autostart_checked {
+            let now = Instant::now();
+            if now >= self.autostart_retry {
+                let _ = self.cmd.send(Command::Read("dashboard"));
+                self.autostart_retry = now + AUTOSTART_RETRY;
+            }
+            ctx.request_repaint_after(self.autostart_retry.saturating_duration_since(now));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.placed {
-            if let Some(h) = self.hwnd {
+            if let Some(h) = self.hwnd
+                && !self.background
+            {
                 win::show(h);
             }
             self.placed = true;

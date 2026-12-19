@@ -82,7 +82,7 @@ impl Sensors {
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows_sys::Win32::System::Performance::{
         PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
         PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
@@ -179,7 +179,13 @@ mod imp {
     impl Nvml {
         pub fn new() -> Option<Self> {
             unsafe {
-                let lib = LoadLibraryW(wide("nvml.dll").as_ptr());
+                // Only from System32, where the NVIDIA driver installs it: never from PATH, since
+                // the app may run as administrator.
+                let lib = LoadLibraryExW(
+                    wide("nvml.dll").as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
                 if lib.is_null() {
                     return None;
                 }

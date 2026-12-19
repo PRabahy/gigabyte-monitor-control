@@ -65,7 +65,21 @@ Click the tray icon for a flyout with brightness, contrast, picture mode, black 
 blue light, overdrive, refresh-rate overlay, crosshair, volume, input and the KVM. Values load in
 the background when the panel opens; changes are written and read back as you move the controls.
 Click elsewhere or press Esc to hide it; right-click the icon to quit. Switching input or the KVM
-asks for a second click.
+asks for a second click. `--background` starts it with the panel closed.
+
+**Start at logon, elevated, without a UAC prompt each time:**
+
+```powershell
+cargo build --release -p gigabyte-monitor-control-tray
+.\scripts\install-windows.ps1            # one UAC prompt; -Uninstall removes it again
+```
+
+The script copies the app to `C:\Program Files\Gigabyte Monitor Control` and registers a
+scheduled task that starts it with `--background` at your logon, with highest privileges. Windows
+doesn't prompt for tasks, so you approve once, when the task is created. The app runs from
+Program Files because an elevated task must never run a file that ordinary programs can replace.
+For the same reason the app loads DLLs only from System32, its own folder and PawnIO's install
+folder, never from `PATH`. Re-run the script after rebuilding to update the installed copy.
 
 **PC stats on the monitor's Dashboard.** The OSD Dashboard can show CPU and GPU figures, but the
 monitor can't measure them: the PC has to send them. Tick "PC stats on monitor" and the tray app
@@ -89,7 +103,8 @@ Windows Defender began blocking the old WinRing0 driver.
 1. Install PawnIO from its GitHub releases:
    [namazso/PawnIO.Setup](https://github.com/namazso/PawnIO.Setup/releases) (`PawnIO_setup.exe`,
    signed by namazso.eu).
-2. Run the tray app as administrator. PawnIO only lets administrators use it.
+2. Run the tray app as administrator (the install script above does this at every logon).
+   PawnIO only lets administrators use it.
 
 Without either, everything else still works and the panel says why CPU temperature is missing.
 The app talks to PawnIO through its documented library and loads the official signed
@@ -116,6 +131,7 @@ the Ryzen temperature register, the same one Linux's `k10temp` driver reads.
 | `src/features.rs` | Named settings with codes, value names and safety classes |
 | `src/main.rs` | The `gigactl` CLI |
 | `tray/` | The Windows tray app (egui) |
+| `scripts/install-windows.ps1` | Installs the tray app and its elevated logon task |
 | `tray/assets/pawnio/` | The signed PawnIO module for AMD CPUs (LGPL-2.1), with provenance |
 | `docs/` | Protocol spec and raw research output |
 | `research/powershell/` | The original PowerShell probes used to confirm the protocol |
