@@ -32,21 +32,21 @@ The full reverse-engineered protocol, the live test log and the M27Q's supported
 cargo install --git https://github.com/PRabahy/gigabyte-monitor-control
 ```
 
-or clone and `cargo build --release`.
+or clone and `cargo build --release`. Either way the command is `gigactl`.
 
 ## Usage
 
 ```
-gigabyte-monitor-control devices                        # list bridges
-gigabyte-monitor-control info                           # model and firmware
-gigabyte-monitor-control features                       # every setting it knows by name
-gigabyte-monitor-control get                            # read all of them
-gigabyte-monitor-control get brightness overdrive
-gigabyte-monitor-control set brightness 70
-gigabyte-monitor-control set picture-mode fps
-gigabyte-monitor-control set input dp --yes             # blanks the screen while switching
-gigabyte-monitor-control caps                           # DDC/CI capabilities string
-gigabyte-monitor-control scan --csv e0.csv              # which Gigabyte E0 sub-commands this firmware handles (read-only)
+gigactl devices                          # list bridges
+gigactl info                             # model and firmware
+gigactl features                         # every setting it knows by name
+gigactl get                              # read all of them
+gigactl get brightness overdrive
+gigactl set brightness 70
+gigactl set picture-mode fps
+gigactl set input dp --yes               # blanks the screen while switching
+gigactl caps                             # DDC/CI capabilities string
+gigactl scan --csv e0.csv                # which Gigabyte E0 sub-commands this firmware handles (read-only)
 ```
 
 Every `set` reads the value back and reports what the monitor actually stored. If a write is
@@ -70,7 +70,7 @@ dropped, it is resent once.
 | `src/usb.rs` | Control transfers: libusb-win32 driver (Windows), rusb (others) |
 | `src/monitor.rs` | `Monitor`: busy retries, timing, verified writes, capabilities |
 | `src/features.rs` | Named settings with codes, value names and safety classes |
-| `src/main.rs` | The `gigabyte-monitor-control` CLI |
+| `src/main.rs` | The `gigactl` CLI |
 | `docs/` | Protocol spec and raw research output |
 | `research/powershell/` | The original PowerShell probes used to confirm the protocol |
 

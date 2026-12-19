@@ -8,9 +8,9 @@ use gigabyte_monitor_control::{Monitor, ddc};
 
 /// Control Gigabyte monitors over USB (DDC/CI through the monitor's hub).
 #[derive(Parser)]
-#[command(version, about)]
+#[command(name = "gigactl", version, about)]
 struct Cli {
-    /// Device path from `gigabyte-monitor-control devices` (default: the first one found).
+    /// Device path from `gigactl devices` (default: the first one found).
     #[arg(long, global = true)]
     device: Option<String>,
     #[command(subcommand)]
@@ -135,7 +135,7 @@ fn get(m: &mut Monitor, names: &[String]) -> Result<()> {
     } else {
         names
             .iter()
-            .map(|n| features::find(n).with_context(|| format!("unknown setting '{n}' (see `gigabyte-monitor-control features`)")))
+            .map(|n| features::find(n).with_context(|| format!("unknown setting '{n}' (see `gigactl features`)")))
             .collect::<Result<_>>()?
     };
     for f in list {
@@ -148,7 +148,7 @@ fn get(m: &mut Monitor, names: &[String]) -> Result<()> {
 }
 
 fn set(m: &mut Monitor, name: &str, value: &str, yes: bool) -> Result<()> {
-    let f = features::find(name).with_context(|| format!("unknown setting '{name}' (see `gigabyte-monitor-control features`)"))?;
+    let f = features::find(name).with_context(|| format!("unknown setting '{name}' (see `gigactl features`)"))?;
     if f.access == Access::ReadOnly {
         bail!("{} is read-only", f.name);
     }

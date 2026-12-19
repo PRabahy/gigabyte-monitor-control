@@ -8,6 +8,10 @@ repository = "https://github.com/PRabahy/gigabyte-monitor-control"
 keywords = ["gigabyte", "monitor", "ddc", "kvm", "m27q"]
 categories = ["hardware-support", "command-line-utilities"]
 
+[[bin]]
+name = "gigactl"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
