@@ -1,11 +1,11 @@
 ﻿[package]
-name = "gbosd"
+name = "gigabyte-monitor-control"
 version = "0.1.0"
 edition = "2024"
-description = "Control Gigabyte monitors (M27Q and others) over their USB hub: an open replacement for OSD Sidekick"
+description = "Open-source alternative to Gigabyte OSD Sidekick: control Gigabyte / AORUS monitors (M27Q and others) over USB: brightness, picture modes, input, KVM"
 license = "MIT"
-repository = "https://github.com/PRabahy/gbosd"
-keywords = ["monitor", "ddc", "gigabyte", "kvm", "osd"]
+repository = "https://github.com/PRabahy/gigabyte-monitor-control"
+keywords = ["gigabyte", "monitor", "ddc", "kvm", "m27q"]
 categories = ["hardware-support", "command-line-utilities"]
 
 [dependencies]

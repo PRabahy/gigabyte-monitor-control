@@ -3,10 +3,10 @@
 //! transfers to a VIA Labs bridge.
 //!
 //! ```no_run
-//! let mut m = gbosd::Monitor::open_default(None)?;
+//! let mut m = gigabyte_monitor_control::Monitor::open_default(None)?;
 //! println!("{} F{:02}", m.model()?, m.firmware()?);
 //! m.set_vcp_verified(0x10, 80)?; // brightness 80
-//! # Ok::<(), gbosd::Error>(())
+//! # Ok::<(), gigabyte_monitor_control::Error>(())
 //! ```
 //!
 //! The protocol is documented in `docs/PROTOCOL.md`.

@@ -2,15 +2,15 @@ use std::io::Write as _;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use gbosd::ddc::VcpReply;
-use gbosd::features::{self, Access, Code, E0_NEVER_TOUCH, FEATURES, Feature, Safety};
-use gbosd::{Monitor, ddc};
+use gigabyte_monitor_control::ddc::VcpReply;
+use gigabyte_monitor_control::features::{self, Access, Code, E0_NEVER_TOUCH, FEATURES, Feature, Safety};
+use gigabyte_monitor_control::{Monitor, ddc};
 
 /// Control Gigabyte monitors over USB (DDC/CI through the monitor's hub).
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// Device path from `gbosd devices` (default: the first one found).
+    /// Device path from `gigabyte-monitor-control devices` (default: the first one found).
     #[arg(long, global = true)]
     device: Option<String>,
     #[command(subcommand)]
@@ -82,7 +82,7 @@ fn open(device: &Option<String>) -> Result<Monitor> {
 fn devices() -> Result<()> {
     let all = Monitor::find_all()?;
     if all.is_empty() {
-        println!("{}", gbosd::Error::NoDevice);
+        println!("{}", gigabyte_monitor_control::Error::NoDevice);
     }
     for d in all {
         println!("{}  {:04x}:{:04x}", d.path, d.vid, d.pid);
@@ -135,7 +135,7 @@ fn get(m: &mut Monitor, names: &[String]) -> Result<()> {
     } else {
         names
             .iter()
-            .map(|n| features::find(n).with_context(|| format!("unknown setting '{n}' (see `gbosd features`)")))
+            .map(|n| features::find(n).with_context(|| format!("unknown setting '{n}' (see `gigabyte-monitor-control features`)")))
             .collect::<Result<_>>()?
     };
     for f in list {
@@ -148,7 +148,7 @@ fn get(m: &mut Monitor, names: &[String]) -> Result<()> {
 }
 
 fn set(m: &mut Monitor, name: &str, value: &str, yes: bool) -> Result<()> {
-    let f = features::find(name).with_context(|| format!("unknown setting '{name}' (see `gbosd features`)"))?;
+    let f = features::find(name).with_context(|| format!("unknown setting '{name}' (see `gigabyte-monitor-control features`)"))?;
     if f.access == Access::ReadOnly {
         bail!("{} is read-only", f.name);
     }

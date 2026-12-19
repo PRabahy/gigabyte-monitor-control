@@ -500,6 +500,13 @@ entry).
 
 ---
 
+### Rust CLI check (2026-12-19, screen awake)
+
+`gigabyte-monitor-control` from this repo, talking to the driver directly with Sidekick still
+running: `info` gave `M27Q` / `F08`; `get` read all 36 named settings in 9 s; `caps` returned the
+same string as §9. `set brightness 70` read back 70 and was restored to 100. `set refresh-overlay
+on` read back 1 in 1.6 s and was turned off again. Every value was confirmed back at its original.
+
 ### Monitor in standby (2026-12-19)
 
 With the PC idle past its display timeout, the bridge still enumerated and accepted writes, and
