@@ -76,9 +76,25 @@ overlay is already on when the app starts, it starts feeding by itself.
 |---|---|
 | CPU usage, CPU clock | Windows performance counters (same as Task Manager) |
 | GPU temperature, clock, fan, usage | NVIDIA NVML (comes with the driver) |
-| CPU temperature, CPU fan | Not yet: Windows only exposes them through a kernel driver. Hidden on the overlay. |
+| CPU temperature (AMD Ryzen) | [PawnIO](https://github.com/namazso/PawnIO) driver, see below |
+| CPU fan | Not yet (it sits on the motherboard's Super I/O chip). Hidden on the overlay. |
 
-AMD and Intel GPUs aren't read yet; their items are hidden too.
+AMD and Intel GPUs and Intel CPU temperatures aren't read yet; their items are hidden too.
+
+**CPU temperature needs PawnIO and admin rights.** Windows only exposes CPU temperature sensors
+through a kernel driver. This app uses [PawnIO](https://github.com/namazso/PawnIO), the
+open-source signed driver that LibreHardwareMonitor, Fan Control and OpenRGB moved to after
+Windows Defender began blocking the old WinRing0 driver.
+
+1. Install PawnIO from its GitHub releases:
+   [namazso/PawnIO.Setup](https://github.com/namazso/PawnIO.Setup/releases) (`PawnIO_setup.exe`,
+   signed by namazso.eu).
+2. Run the tray app as administrator. PawnIO only lets administrators use it.
+
+Without either, everything else still works and the panel says why CPU temperature is missing.
+The app talks to PawnIO through its documented library and loads the official signed
+`AMDFamily17` module (LGPL-2.1, bundled in [`tray/assets/pawnio`](tray/assets/pawnio)) to read
+the Ryzen temperature register, the same one Linux's `k10temp` driver reads.
 
 ### Safety
 
@@ -100,6 +116,7 @@ AMD and Intel GPUs aren't read yet; their items are hidden too.
 | `src/features.rs` | Named settings with codes, value names and safety classes |
 | `src/main.rs` | The `gigactl` CLI |
 | `tray/` | The Windows tray app (egui) |
+| `tray/assets/pawnio/` | The signed PawnIO module for AMD CPUs (LGPL-2.1), with provenance |
 | `docs/` | Protocol spec and raw research output |
 | `research/powershell/` | The original PowerShell probes used to confirm the protocol |
 
@@ -115,4 +132,6 @@ support that doesn't need Gigabyte's DLLs.
 This is an independent project, not affiliated with or endorsed by GIGABYTE. It contains no
 Gigabyte code or binaries. The protocol was worked out for interoperability.
 
-MIT licensed.
+MIT licensed, except `tray/assets/pawnio/AMDFamily17.bin`, an unmodified module from
+[PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) under LGPL-2.1. PawnIO itself is not
+included; users install it separately.

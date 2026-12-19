@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cputemp;
 mod icon;
 mod sensors;
 mod win;
@@ -43,6 +44,9 @@ fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--print-sensors") {
         let mut s = sensors::Sensors::new();
         println!("available: {:?}", s.available());
+        if let Some(note) = &s.cpu_temp_note {
+            println!("{note}");
+        }
         for _ in 0..3 {
             std::thread::sleep(Duration::from_secs(1));
             let line: Vec<String> = s
@@ -118,6 +122,7 @@ struct App {
     /// Dashboard feed running, the stats it sends, and the latest readings.
     feed: bool,
     feed_stats: Vec<Stat>,
+    feed_note: Option<String>,
     readings: Vec<(Stat, Option<i32>)>,
     /// Whether the startup check "overlay already on, so start feeding" has happened.
     feed_autostart_checked: bool,
@@ -180,6 +185,7 @@ impl App {
             hidden_at: None,
             feed: false,
             feed_stats: Vec::new(),
+            feed_note: None,
             readings: Vec::new(),
             feed_autostart_checked: false,
         };
@@ -272,9 +278,10 @@ impl App {
                 }
                 Event::Warning(msg) => self.message = Some(msg),
                 Event::Busy(b) => self.busy = b,
-                Event::Feed { on, stats } => {
+                Event::Feed { on, stats, note } => {
                     self.feed = on;
                     self.feed_stats = stats;
+                    self.feed_note = note;
                     if !on {
                         self.readings.clear();
                     }
@@ -445,6 +452,11 @@ impl App {
             ui.label("");
             ui.weak(stats_line(&self.readings, &self.feed_stats));
             ui.end_row();
+            if let Some(note) = &self.feed_note {
+                ui.label("");
+                ui.add(egui::Label::new(egui::RichText::new(note).small().weak()).wrap());
+                ui.end_row();
+            }
         }
     }
 }
@@ -456,6 +468,9 @@ fn stats_line(readings: &[(Stat, Option<i32>)], stats: &[Stat]) -> String {
     }
     let get = |s: Stat| readings.iter().find(|(r, _)| *r == s).and_then(|(_, v)| *v);
     let mut cpu = Vec::new();
+    if let Some(v) = get(Stat::CpuTemp) {
+        cpu.push(format!("{v} °C"));
+    }
     if let Some(v) = get(Stat::CpuUsage) {
         cpu.push(format!("{v}%"));
     }

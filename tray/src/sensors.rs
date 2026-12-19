@@ -3,7 +3,9 @@
 //! * CPU usage and clock: Windows performance counters (the figures Task Manager shows).
 //! * GPU temperature, clock, fan and usage: NVIDIA's NVML (`nvml.dll`, installed with the
 //!   driver), loaded at runtime so the app still starts without an NVIDIA card.
-//! * CPU temperature and fan: not read. Windows exposes them only through a kernel driver.
+//! * CPU temperature: AMD Ryzen through the PawnIO driver, when installed and the app runs as
+//!   administrator (see `cputemp`).
+//! * CPU fan: not read yet (it sits on the motherboard's Super I/O chip).
 
 use gigabyte_monitor_control::dashboard::Stat;
 
@@ -13,17 +15,25 @@ pub struct Sensors {
     pdh: Option<imp::Pdh>,
     #[cfg(windows)]
     nvml: Option<imp::Nvml>,
+    #[cfg(windows)]
+    cpu_temp: Option<crate::cputemp::CpuTemp>,
+    /// Why CPU temperature is unavailable, for the UI.
+    pub cpu_temp_note: Option<String>,
 }
 
 impl Sensors {
     pub fn new() -> Self {
         #[cfg(windows)]
         {
-            Self { pdh: imp::Pdh::new(), nvml: imp::Nvml::new() }
+            let (cpu_temp, cpu_temp_note) = match crate::cputemp::CpuTemp::open() {
+                Ok(t) => (Some(t), None),
+                Err(why) => (None, Some(why)),
+            };
+            Self { pdh: imp::Pdh::new(), nvml: imp::Nvml::new(), cpu_temp, cpu_temp_note }
         }
         #[cfg(not(windows))]
         {
-            Self {}
+            Self { cpu_temp_note: Some("CPU temperature: Windows only so far".into()) }
         }
     }
 
@@ -34,6 +44,9 @@ impl Sensors {
         {
             if self.pdh.is_some() {
                 v.extend([Stat::CpuClock, Stat::CpuUsage]);
+            }
+            if self.cpu_temp.is_some() {
+                v.push(Stat::CpuTemp);
             }
             if self.nvml.is_some() {
                 v.extend([Stat::GpuTemp, Stat::GpuClock, Stat::GpuFan, Stat::GpuUsage]);
@@ -51,6 +64,9 @@ impl Sensors {
                 let (usage, clock) = p.sample();
                 out.push((Stat::CpuClock, clock));
                 out.push((Stat::CpuUsage, usage));
+            }
+            if let Some(t) = self.cpu_temp.as_ref() {
+                out.push((Stat::CpuTemp, t.read().map(|c| c.round() as i32)));
             }
             if let Some(n) = self.nvml.as_ref() {
                 out.push((Stat::GpuTemp, n.temperature()));

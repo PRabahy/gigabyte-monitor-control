@@ -45,7 +45,7 @@ pub enum Event {
     Warning(String),
     Busy(bool),
     /// The dashboard feed started (with the stats it sends) or stopped.
-    Feed { on: bool, stats: Vec<Stat> },
+    Feed { on: bool, stats: Vec<Stat>, note: Option<String> },
     /// The latest readings, sent about once a second while feeding.
     Stats(Vec<(Stat, Option<i32>)>),
 }
@@ -108,7 +108,7 @@ impl Feed {
             }
         }
         self.ready = true;
-        send(Event::Feed { on: true, stats: available });
+        send(Event::Feed { on: true, stats: available, note: self.sensors.cpu_temp_note.clone() });
         Ok(())
     }
 }
@@ -164,7 +164,7 @@ fn run(rx: Receiver<Command>, tx: Sender<Event>, wake: impl Fn()) {
                 (true, false) => feed = Some(Feed::new()),
                 (false, true) => {
                     feed = None;
-                    send(Event::Feed { on: false, stats: Vec::new() });
+                    send(Event::Feed { on: false, stats: Vec::new(), note: None });
                 }
                 _ => {}
             }
