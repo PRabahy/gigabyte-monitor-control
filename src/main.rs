@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gigabyte_monitor_control::ddc::VcpReply;
 use gigabyte_monitor_control::features::{self, Access, Code, E0_NEVER_TOUCH, FEATURES, Feature, Safety};
+use gigabyte_monitor_control::dashboard::Stat;
 use gigabyte_monitor_control::{Monitor, ddc};
 
 /// Control Gigabyte monitors over USB (DDC/CI through the monitor's hub).
@@ -43,6 +44,12 @@ enum Command {
         #[arg(long)]
         csv: Option<std::path::PathBuf>,
     },
+    /// The OSD Dashboard: `items` lists which stats it shows; `push <stat> <value|na>` sends one
+    /// figure. Turn the overlay itself on with `set dashboard on`.
+    Dashboard {
+        #[command(subcommand)]
+        action: DashAction,
+    },
     /// Debugging: send a get for a VCP code (or `e0 <sub>`) and print the raw reply bytes.
     Raw {
         /// `vcp` or `e0`.
@@ -53,6 +60,65 @@ enum Command {
         #[arg(long, default_value_t = 12)]
         len: usize,
     },
+}
+
+#[derive(Subcommand)]
+enum DashAction {
+    /// Show which stats the overlay displays.
+    Items,
+    /// Show or hide one stat on the overlay.
+    Show { stat: String, on: String },
+    /// Push one figure; `na` shows it as unavailable.
+    Push { stat: String, value: String },
+}
+
+fn stat_by_name(s: &str) -> Result<Stat> {
+    let key = |x: &str| x.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    Stat::ALL
+        .into_iter()
+        .find(|st| key(st.label()) == key(s) || key(&st.label().replace("temperature", "temp")) == key(s))
+        .with_context(|| {
+            let names: Vec<String> = Stat::ALL.iter().map(|s| s.label().to_lowercase().replace(' ', "-")).collect();
+            format!("unknown stat '{s}'; one of: {}", names.join(", "))
+        })
+}
+
+fn dashboard(m: &mut Monitor, action: DashAction) -> Result<()> {
+    match action {
+        DashAction::Items => {
+            for st in Stat::ALL {
+                let shown = match m.get_e0(st.visibility_sub())? {
+                    Some(v) if v.current != 0 => "shown",
+                    Some(_) => "hidden",
+                    None => "not supported",
+                };
+                println!("{:<16} {shown}", st.label());
+            }
+        }
+        DashAction::Show { stat, on } => {
+            let st = stat_by_name(&stat)?;
+            let v = match on.as_str() {
+                "on" | "1" | "yes" => 1,
+                "off" | "0" | "no" => 0,
+                _ => bail!("expected on or off"),
+            };
+            let r = m.set_e0_verified(st.visibility_sub(), v)?;
+            println!("{}: {}", st.label(), if r.current != 0 { "shown" } else { "hidden" });
+        }
+        DashAction::Push { stat, value } => {
+            let st = stat_by_name(&stat)?;
+            let v = match value.as_str() {
+                "na" => None,
+                n => Some(n.parse::<i32>().context("value must be a number or na")?),
+            };
+            m.push_dashboard(st, v)?;
+            match v {
+                Some(v) => println!("{}: pushed {v} {}", st.label(), st.unit()),
+                None => println!("{}: pushed unavailable", st.label()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -71,6 +137,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Scan { csv } => scan(&mut open(&cli.device)?, csv.as_deref()),
+        Command::Dashboard { action } => dashboard(&mut open(&cli.device)?, action),
         Command::Raw { kind, code, len } => raw(&mut open(&cli.device)?, &kind, &code, len),
     }
 }

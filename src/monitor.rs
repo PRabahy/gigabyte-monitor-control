@@ -65,6 +65,8 @@ pub struct Timing {
     pub vcp_settle: Duration,
     /// After a Gigabyte `E0` set. 300 ms was too short on an M27Q: the next command was dropped.
     pub e0_settle: Duration,
+    /// After each dashboard push (OSD Sidekick uses 300 ms).
+    pub dashboard_gap: Duration,
 }
 
 impl Default for Timing {
@@ -76,6 +78,7 @@ impl Default for Timing {
             busy_attempts: 6,
             vcp_settle: Duration::from_millis(300),
             e0_settle: Duration::from_millis(1000),
+            dashboard_gap: Duration::from_millis(300),
         }
     }
 }
@@ -237,6 +240,14 @@ impl Monitor {
         Err(Error::NotConfirmed { wanted: value as u16, got: last })
     }
 
+    /// Push one Dashboard figure (`None` shows it as unavailable). Write-only: the monitor has no
+    /// way to read it back.
+    pub fn push_dashboard(&mut self, stat: crate::dashboard::Stat, value: Option<i32>) -> Result<(), Error> {
+        self.send(&crate::dashboard::push_frame(stat, value))?;
+        sleep(self.timing.dashboard_gap);
+        Ok(())
+    }
+
     /// Model string (`E0 5E`), e.g. `M27Q` (Novatek build) or `M27Q_1` (Realtek build).
     pub fn model(&mut self) -> Result<String, Error> {
         for attempt in 0..3 {
@@ -330,6 +341,7 @@ mod tests {
             busy_attempts: 6,
             vcp_settle: Duration::ZERO,
             e0_settle: Duration::ZERO,
+            dashboard_gap: Duration::ZERO,
         };
         (m, fake)
     }

@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod icon;
+mod sensors;
 mod win;
 mod worker;
 
@@ -15,6 +16,7 @@ use eframe::egui;
 use gigabyte_monitor_control::features;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use gigabyte_monitor_control::dashboard::Stat;
 use worker::{Command, Event};
 
 /// Settings shown in the panel, in the order they are read when it opens.
@@ -31,15 +33,31 @@ const SHOWN: &[&str] = &[
     "input",
     "kvm",
     "kvm-enabled",
+    "dashboard",
+    "dashboard-location",
 ];
 
 const INPUTS: &[(u16, &str)] = &[(0, "HDMI 1"), (1, "HDMI 2"), (2, "DP")];
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--print-sensors") {
+        let mut s = sensors::Sensors::new();
+        println!("available: {:?}", s.available());
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_secs(1));
+            let line: Vec<String> = s
+                .sample()
+                .into_iter()
+                .map(|(st, v)| format!("{} {}", st.label(), v.map_or("n/a".into(), |v| format!("{v} {}", st.unit()))))
+                .collect();
+            println!("{}", line.join(" | "));
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gigabyte Monitor Control")
-            .with_inner_size([340.0, 515.0])
+            .with_inner_size([340.0, 640.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
@@ -96,6 +114,13 @@ struct App {
     placed: bool,
     was_focused: bool,
     hidden_at: Option<Instant>,
+
+    /// Dashboard feed running, the stats it sends, and the latest readings.
+    feed: bool,
+    feed_stats: Vec<Stat>,
+    readings: Vec<(Stat, Option<i32>)>,
+    /// Whether the startup check "overlay already on, so start feeding" has happened.
+    feed_autostart_checked: bool,
 }
 
 impl App {
@@ -153,6 +178,10 @@ impl App {
             placed: false,
             was_focused: false,
             hidden_at: None,
+            feed: false,
+            feed_stats: Vec::new(),
+            readings: Vec::new(),
+            feed_autostart_checked: false,
         };
         app.read_all();
         Ok(app)
@@ -208,6 +237,13 @@ impl App {
                     self.message = Some(msg);
                 }
                 Event::Value { name, value } => {
+                    if name == "dashboard" && !self.feed_autostart_checked {
+                        // The overlay is already on: it has nothing to show unless we feed it.
+                        self.feed_autostart_checked = true;
+                        if value.is_some_and(|(v, _)| v == 1) {
+                            let _ = self.cmd.send(Command::Feed(true));
+                        }
+                    }
                     let s = self.settings.entry(name).or_default();
                     match value {
                         Some((v, max)) => {
@@ -236,6 +272,14 @@ impl App {
                 }
                 Event::Warning(msg) => self.message = Some(msg),
                 Event::Busy(b) => self.busy = b,
+                Event::Feed { on, stats } => {
+                    self.feed = on;
+                    self.feed_stats = stats;
+                    if !on {
+                        self.readings.clear();
+                    }
+                }
+                Event::Stats(r) => self.readings = r,
             }
         }
         while let Ok(e) = self.tray_rx.try_recv() {
@@ -380,6 +424,67 @@ impl App {
     }
 }
 
+impl App {
+    fn dashboard_rows(&mut self, ui: &mut egui::Ui) {
+        if self.get("dashboard").is_some_and(|s| s.supported == Some(false)) {
+            return;
+        }
+        ui.label("PC stats on monitor");
+        let mut on = self.feed;
+        ui.checkbox(&mut on, "");
+        ui.end_row();
+        if on != self.feed {
+            self.feed = on;
+            let _ = self.cmd.send(Command::Feed(on));
+            if !on {
+                self.set("dashboard", 0);
+            }
+        }
+        if self.feed {
+            self.steps(ui, "dashboard-location", "Position", |i| if i == 0 { "Top".into() } else { "Bottom".into() });
+            ui.label("");
+            ui.weak(stats_line(&self.readings, &self.feed_stats));
+            ui.end_row();
+        }
+    }
+}
+
+/// "CPU 12% 3.7 GHz · GPU 43 °C 4% 210 MHz 0 RPM"
+fn stats_line(readings: &[(Stat, Option<i32>)], stats: &[Stat]) -> String {
+    if readings.is_empty() {
+        return if stats.is_empty() { "Starting…".into() } else { "Waiting for the first reading…".into() };
+    }
+    let get = |s: Stat| readings.iter().find(|(r, _)| *r == s).and_then(|(_, v)| *v);
+    let mut cpu = Vec::new();
+    if let Some(v) = get(Stat::CpuUsage) {
+        cpu.push(format!("{v}%"));
+    }
+    if let Some(v) = get(Stat::CpuClock) {
+        cpu.push(format!("{:.1} GHz", v as f32 / 1000.0));
+    }
+    let mut gpu = Vec::new();
+    if let Some(v) = get(Stat::GpuTemp) {
+        gpu.push(format!("{v} °C"));
+    }
+    if let Some(v) = get(Stat::GpuUsage) {
+        gpu.push(format!("{v}%"));
+    }
+    if let Some(v) = get(Stat::GpuClock) {
+        gpu.push(format!("{v} MHz"));
+    }
+    if let Some(v) = get(Stat::GpuFan) {
+        gpu.push(format!("{v} RPM"));
+    }
+    let mut parts = Vec::new();
+    if !cpu.is_empty() {
+        parts.push(format!("CPU {}", cpu.join(" ")));
+    }
+    if !gpu.is_empty() {
+        parts.push(format!("GPU {}", gpu.join(" ")));
+    }
+    parts.join("\n")
+}
+
 fn pretty(s: &str) -> String {
     match s {
         "fps" => "FPS".into(),
@@ -448,6 +553,8 @@ impl eframe::App for App {
                     self.steps(ui, "crosshair", "Crosshair", |i| if i == 0 { "Off".into() } else { i.to_string() });
                     heading(ui, "Audio");
                     self.slider(ui, "volume", "Volume");
+                    heading(ui, "Dashboard");
+                    self.dashboard_rows(ui);
                     heading(ui, "Input");
                     self.input_row(ui);
                 });

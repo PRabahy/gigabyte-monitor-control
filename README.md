@@ -47,6 +47,9 @@ gigactl set picture-mode fps
 gigactl set input dp --yes               # blanks the screen while switching
 gigactl caps                             # DDC/CI capabilities string
 gigactl scan --csv e0.csv                # which Gigabyte E0 sub-commands this firmware handles (read-only)
+gigactl set dashboard on                 # show the OSD Dashboard overlay
+gigactl dashboard items                  # which stats it shows
+gigactl dashboard push gpu-temp 55       # send one figure (`na` = unavailable)
 ```
 
 Every `set` reads the value back and reports what the monitor actually stored. If a write is
@@ -63,6 +66,19 @@ blue light, overdrive, refresh-rate overlay, crosshair, volume, input and the KV
 the background when the panel opens; changes are written and read back as you move the controls.
 Click elsewhere or press Esc to hide it; right-click the icon to quit. Switching input or the KVM
 asks for a second click.
+
+**PC stats on the monitor's Dashboard.** The OSD Dashboard can show CPU and GPU figures, but the
+monitor can't measure them: the PC has to send them. Tick "PC stats on monitor" and the tray app
+turns the overlay on and keeps it fed once a second, even while the panel is hidden. If the
+overlay is already on when the app starts, it starts feeding by itself.
+
+| Stat | Source |
+|---|---|
+| CPU usage, CPU clock | Windows performance counters (same as Task Manager) |
+| GPU temperature, clock, fan, usage | NVIDIA NVML (comes with the driver) |
+| CPU temperature, CPU fan | Not yet: Windows only exposes them through a kernel driver. Hidden on the overlay. |
+
+AMD and Intel GPUs aren't read yet; their items are hidden too.
 
 ### Safety
 

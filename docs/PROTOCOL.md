@@ -265,6 +265,34 @@ overdrive, `+6` OSD time, `+7` PIP/PBP, `+8` PBP source, `+9` PIP size, `+10` PI
 `+11..14` quick switch U/D/R/L, `+15` sharpness, `+16` transparency, `+17` dashboard on,
 `+18..21` GPU temp/freq/fan/usage, `+22` FPS.
 
+### Dashboard feed (`E0 18`, `1A`–`21`, `40`–`48`, `55`–`5D`)
+
+The monitor cannot measure the PC: the host pushes each figure, and the OSD Dashboard shows the
+last value it received. Turning the Dashboard on (`E0 18` = 1) only shows the overlay.
+
+| Stat | Value sub | Unavailable sub | Show/hide sub | Unit |
+|---|---|---|---|---|
+| Mouse DPI | `4A` | `55` | `40` | DPI |
+| CPU temperature | `1A` | `56` | `41` | °C, signed |
+| CPU clock | `1B` | `57` | `42` | MHz |
+| CPU fan | `1C` | `58` | `43` | RPM |
+| CPU usage | `1D` | `59` | `44` | % |
+| GPU temperature | `1E` | `5A` | `45` | °C, signed |
+| GPU clock | `1F` | `5B` | `46` | MHz |
+| GPU fan | `20` | `5C` | `47` | RPM |
+| GPU usage | `21` | `5D` | `48` | % |
+
+- **Value push:** `6E 51 87 03 E0 <sub> d2 d1 d0 sign`, with `|v| = d2·10000 + d1·100 + d0` and
+  `sign` 1 for negative (only sent for temperatures).
+- **Unavailable:** `6E 51 87 03 E0 <sub> 00 00 01 01`, sent instead of the value when the sensor
+  read fails.
+- **Show/hide:** a normal `E0` set, 0/1. Readable on the M27Q (`40`–`48` are in the handled list).
+- **Confirmed live (2026-12-19, M27Q F08):** pushed test values appeared on the overlay as sent,
+  the unavailable form showed for CPU fan, and the tray app's 1 s feed (300 ms between pushes)
+  updated the overlay continuously. Hiding items with `41`–`48` read back correctly.
+- **Timing in Sidekick:** a 1 s timer collects sensors (by running `UTHardwareMonitorCmd.exe` and
+  parsing its XML) and pushes every selected stat, sleeping 300 ms after each push.
+
 ### Custom crosshair upload (`E0 36`)
 
 24 packets, one per row, each 37 bytes, about 350 ms apart:

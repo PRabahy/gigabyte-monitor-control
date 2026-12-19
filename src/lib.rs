@@ -11,6 +11,7 @@
 //!
 //! The protocol is documented in `docs/PROTOCOL.md`.
 
+pub mod dashboard;
 pub mod ddc;
 pub mod features;
 pub mod monitor;
