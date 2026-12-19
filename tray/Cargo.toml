@@ -1,0 +1,13 @@
+[package]
+name = "gigabyte-monitor-control-tray"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+gigabyte-monitor-control = { version = "0.1.0", path = ".." }
+raw-window-handle = "0.6.2"
+tray-icon = "0.28.0"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }

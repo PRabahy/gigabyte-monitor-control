@@ -1,0 +1,475 @@
+//! Tray app for Gigabyte monitors: click the tray icon for a flyout panel with the everyday
+//! settings. Clicking elsewhere or pressing Esc hides it again.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod icon;
+mod win;
+mod worker;
+
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use gigabyte_monitor_control::features;
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use worker::{Command, Event};
+
+/// Settings shown in the panel, in the order they are read when it opens.
+const SHOWN: &[&str] = &[
+    "brightness",
+    "contrast",
+    "picture-mode",
+    "black-eq",
+    "low-blue-light",
+    "volume",
+    "overdrive",
+    "refresh-overlay",
+    "crosshair",
+    "input",
+    "kvm",
+    "kvm-enabled",
+];
+
+const INPUTS: &[(u16, &str)] = &[(0, "HDMI 1"), (1, "HDMI 2"), (2, "DP")];
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Gigabyte Monitor Control")
+            .with_inner_size([340.0, 515.0])
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
+            .with_taskbar(false),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "gigabyte-monitor-control",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)?))),
+    )
+}
+
+#[derive(Default, Clone, Copy)]
+struct Setting {
+    /// Last value read from (or confirmed by) the monitor.
+    value: Option<u16>,
+    max: u16,
+    /// `Some(false)` once the monitor said it does not have this setting.
+    supported: Option<bool>,
+    /// Value the user picked that the monitor has not confirmed yet.
+    desired: Option<u16>,
+}
+
+impl Setting {
+    fn shown(&self) -> Option<u16> {
+        self.desired.or(self.value)
+    }
+}
+
+/// An action that needs a second click.
+#[derive(Clone, Copy, PartialEq)]
+enum Confirm {
+    Input(u16),
+    Kvm,
+}
+
+struct App {
+    _tray: TrayIcon,
+    quit_id: MenuId,
+    open_id: MenuId,
+    tray_rx: Receiver<TrayIconEvent>,
+    menu_rx: Receiver<MenuEvent>,
+    cmd: Sender<Command>,
+    events: Receiver<Event>,
+    hwnd: Option<win::Hwnd>,
+
+    settings: HashMap<&'static str, Setting>,
+    monitor: Option<String>,
+    busy: bool,
+    message: Option<String>,
+    confirm: Option<Confirm>,
+
+    placed: bool,
+    was_focused: bool,
+    hidden_at: Option<Instant>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let ctx = cc.egui_ctx.clone();
+
+        let menu = Menu::new();
+        let open = MenuItem::new("Open", true, None);
+        let quit = MenuItem::new("Quit", true, None);
+        menu.append_items(&[&open, &quit])?;
+        let tray = TrayIconBuilder::new()
+            .with_icon(tray_icon::Icon::from_rgba(icon::rgba(), icon::SIZE, icon::SIZE)?)
+            .with_tooltip("Gigabyte Monitor Control")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .build()?;
+
+        // Tray and menu events arrive on the UI thread's message loop; forward them and wake
+        // `logic`, which eframe calls even while the window is hidden.
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let c = ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |e| {
+            let _ = tray_tx.send(e);
+            c.request_repaint();
+        }));
+        let (menu_tx, menu_rx) = mpsc::channel();
+        let c = ctx.clone();
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| {
+            let _ = menu_tx.send(e);
+            c.request_repaint();
+        })));
+
+        let c = ctx.clone();
+        let (cmd, events) = worker::spawn(move || c.request_repaint());
+
+        let hwnd = win::from_handle(cc);
+        if let Some(h) = hwnd {
+            win::round_corners(h);
+        }
+
+        let app = Self {
+            _tray: tray,
+            quit_id: quit.id().clone(),
+            open_id: open.id().clone(),
+            tray_rx,
+            menu_rx,
+            cmd,
+            events,
+            hwnd,
+            settings: HashMap::new(),
+            monitor: None,
+            busy: true,
+            message: None,
+            confirm: None,
+            placed: false,
+            was_focused: false,
+            hidden_at: None,
+        };
+        app.read_all();
+        Ok(app)
+    }
+
+    fn read_all(&self) {
+        for &name in SHOWN {
+            let _ = self.cmd.send(Command::Read(name));
+        }
+    }
+
+    fn set(&mut self, name: &'static str, value: u16) {
+        self.settings.entry(name).or_default().desired = Some(value);
+        let _ = self.cmd.send(Command::Set(name, value));
+    }
+
+    fn show(&mut self) {
+        if let Some(h) = self.hwnd {
+            win::show(h);
+        }
+        self.read_all();
+    }
+
+    fn hide(&mut self) {
+        if let Some(h) = self.hwnd {
+            win::hide(h);
+        }
+        self.hidden_at = Some(Instant::now());
+        self.was_focused = false;
+        self.confirm = None;
+    }
+
+    fn toggle(&mut self) {
+        let visible = self.hwnd.is_none_or(win::is_visible);
+        // A click on the tray icon first takes focus away, which already hid the panel.
+        let just_hidden = self.hidden_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+        if visible {
+            self.hide();
+        } else if !just_hidden {
+            self.show();
+        }
+    }
+
+    fn handle_events(&mut self) {
+        while let Ok(e) = self.events.try_recv() {
+            match e {
+                Event::Connected { model, firmware } => {
+                    self.monitor = Some(format!("{model}  ·  F{firmware:02}"));
+                    self.message = None;
+                }
+                Event::Disconnected(msg) => {
+                    self.monitor = None;
+                    self.message = Some(msg);
+                }
+                Event::Value { name, value } => {
+                    let s = self.settings.entry(name).or_default();
+                    match value {
+                        Some((v, max)) => {
+                            s.value = Some(v);
+                            s.max = max;
+                            s.supported = Some(true);
+                        }
+                        None => s.supported = Some(false),
+                    }
+                }
+                Event::SetDone { name, result } => {
+                    let s = self.settings.entry(name).or_default();
+                    match result {
+                        Ok(v) => {
+                            s.value = Some(v);
+                            if s.desired == Some(v) {
+                                s.desired = None;
+                            }
+                        }
+                        Err(msg) => {
+                            s.desired = None;
+                            self.message = Some(msg);
+                            let _ = self.cmd.send(Command::Read(name));
+                        }
+                    }
+                }
+                Event::Warning(msg) => self.message = Some(msg),
+                Event::Busy(b) => self.busy = b,
+            }
+        }
+        while let Ok(e) = self.tray_rx.try_recv() {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                self.toggle();
+            }
+        }
+        while let Ok(e) = self.menu_rx.try_recv() {
+            if e.id == self.quit_id {
+                // Dropping the tray icon removes it right away instead of leaving a ghost icon.
+                std::process::exit(0);
+            } else if e.id == self.open_id {
+                self.show();
+            }
+        }
+    }
+
+    // ---- widgets -------------------------------------------------------------------------
+
+    fn get(&self, name: &str) -> Option<Setting> {
+        self.settings.get(name).copied()
+    }
+
+    /// Label cell plus a placeholder while the value is unknown. Returns the setting when it can
+    /// be edited; `None` hides unsupported settings entirely.
+    fn row_start(&self, ui: &mut egui::Ui, name: &str, label: &str) -> Option<(u16, u16)> {
+        let s = self.get(name).unwrap_or_default();
+        if s.supported == Some(false) {
+            return None;
+        }
+        ui.label(label);
+        match s.shown() {
+            Some(v) => Some((v, s.max)),
+            None => {
+                ui.weak("…");
+                ui.end_row();
+                None
+            }
+        }
+    }
+
+    fn slider(&mut self, ui: &mut egui::Ui, name: &'static str, label: &str) {
+        let Some((cur, max)) = self.row_start(ui, name, label) else { return };
+        let mut v = cur;
+        ui.add(egui::Slider::new(&mut v, 0..=max));
+        ui.end_row();
+        if v != cur {
+            self.set(name, v);
+        }
+    }
+
+    fn toggle_row(&mut self, ui: &mut egui::Ui, name: &'static str, label: &str) {
+        let Some((cur, _)) = self.row_start(ui, name, label) else { return };
+        let mut on = cur != 0;
+        ui.checkbox(&mut on, "");
+        ui.end_row();
+        if on != (cur != 0) {
+            self.set(name, on as u16);
+        }
+    }
+
+    /// Segmented buttons for 0..=max, labelled by `label_of`.
+    fn steps(&mut self, ui: &mut egui::Ui, name: &'static str, label: &str, label_of: fn(u16) -> String) {
+        let Some((cur, max)) = self.row_start(ui, name, label) else { return };
+        let mut v = cur;
+        ui.horizontal(|ui| {
+            for i in 0..=max.min(10) {
+                ui.selectable_value(&mut v, i, label_of(i));
+            }
+        });
+        ui.end_row();
+        if v != cur {
+            self.set(name, v);
+        }
+    }
+
+    fn picture_mode(&mut self, ui: &mut egui::Ui) {
+        let Some((cur, max)) = self.row_start(ui, "picture-mode", "Picture mode") else { return };
+        let names = features::find("picture-mode").map(|f| f.values).unwrap_or(&[]);
+        let name_of = |i: u16| match names.iter().find(|(n, _)| *n == i) {
+            Some((_, s)) => pretty(s),
+            None => format!("Mode {i}"),
+        };
+        let mut v = cur;
+        egui::ComboBox::from_id_salt("picture-mode")
+            .selected_text(name_of(cur))
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                for i in 0..=max {
+                    ui.selectable_value(&mut v, i, name_of(i));
+                }
+            });
+        ui.end_row();
+        if v != cur {
+            self.set("picture-mode", v);
+        }
+    }
+
+    fn input_row(&mut self, ui: &mut egui::Ui) {
+        let Some((cur, max)) = self.row_start(ui, "input", "Input") else { return };
+        let mut v = cur;
+        ui.horizontal(|ui| {
+            for &(i, text) in INPUTS.iter().filter(|(i, _)| *i <= max) {
+                ui.selectable_value(&mut v, i, text);
+            }
+        });
+        ui.end_row();
+        if v != cur {
+            self.confirm = Some(Confirm::Input(v));
+        }
+    }
+
+    fn confirm_box(&mut self, ui: &mut egui::Ui) {
+        let Some(c) = self.confirm else { return };
+        let text = match c {
+            Confirm::Input(i) => format!(
+                "Switch the monitor to {}? This screen goes dark if that input has no signal.",
+                INPUTS.iter().find(|(n, _)| *n == i).map_or("?", |(_, s)| s)
+            ),
+            Confirm::Kvm => "Hand the monitor's USB hub (keyboard, mouse and this app's connection) \
+                to the other computer? Switching back needs the monitor's KVM button."
+                .to_string(),
+        };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(text);
+            ui.horizontal(|ui| {
+                if ui.button("Switch").clicked() {
+                    match c {
+                        Confirm::Input(i) => self.set("input", i),
+                        Confirm::Kvm => {
+                            let other = 1 - self.get("kvm").and_then(|s| s.value).unwrap_or(0).min(1);
+                            self.set("kvm", other);
+                        }
+                    }
+                    self.confirm = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm = None;
+                }
+            });
+        });
+    }
+}
+
+fn pretty(s: &str) -> String {
+    match s {
+        "fps" => "FPS".into(),
+        "rts-rpg" => "RTS/RPG".into(),
+        "srgb" => "sRGB".into(),
+        _ => {
+            let mut c = s.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.placed {
+            if let Some(h) = self.hwnd {
+                win::show(h);
+            }
+            self.placed = true;
+        }
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        if (self.was_focused && !focused) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.hide();
+            return;
+        }
+        self.was_focused = focused;
+
+        // The frame below only covers the content; paint the rest of the window too.
+        ui.painter().rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
+        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(self.monitor.as_deref().unwrap_or("No monitor"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Refresh").clicked() {
+                        self.read_all();
+                    }
+                    if self.busy {
+                        ui.spinner();
+                    }
+                });
+            });
+            ui.separator();
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().slider_width = 120.0;
+                // Grids don't allow add_space; pad the heading label itself instead.
+                let heading = |ui: &mut egui::Ui, text: &str| {
+                    ui.add(egui::Label::new(egui::RichText::new(format!("\n{text}")).strong()));
+                    ui.end_row();
+                };
+                egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    heading(ui, "Picture");
+                    self.slider(ui, "brightness", "Brightness");
+                    self.slider(ui, "contrast", "Contrast");
+                    self.picture_mode(ui);
+                    self.slider(ui, "black-eq", "Black equalizer");
+                    self.slider(ui, "low-blue-light", "Low blue light");
+                    heading(ui, "Gaming");
+                    self.steps(ui, "overdrive", "Overdrive", |i| if i == 0 { "Off".into() } else { i.to_string() });
+                    self.toggle_row(ui, "refresh-overlay", "Refresh rate overlay");
+                    self.steps(ui, "crosshair", "Crosshair", |i| if i == 0 { "Off".into() } else { i.to_string() });
+                    heading(ui, "Audio");
+                    self.slider(ui, "volume", "Volume");
+                    heading(ui, "Input");
+                    self.input_row(ui);
+                });
+                let kvm_on = self.get("kvm-enabled").and_then(|s| s.value) == Some(1);
+                ui.add_space(6.0);
+                if kvm_on
+                    && self.get("kvm").and_then(|s| s.value).is_some()
+                    && self.confirm.is_none()
+                    && ui.button("Send keyboard and mouse to the other computer").clicked()
+                {
+                    self.confirm = Some(Confirm::Kvm);
+                }
+                self.confirm_box(ui);
+            });
+
+            if let Some(msg) = &self.message {
+                ui.separator();
+                ui.small(msg.as_str());
+                if self.monitor.is_none() && ui.small_button("Retry").clicked() {
+                    self.read_all();
+                }
+            }
+        });
+    }
+}

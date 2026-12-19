@@ -22,3 +22,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Secu
 
 [target."cfg(not(windows))".dependencies]
 rusb = "0.9.4"
+
+[workspace]
+members = ["tray"]
+

@@ -52,6 +52,18 @@ gigactl scan --csv e0.csv                # which Gigabyte E0 sub-commands this f
 Every `set` reads the value back and reports what the monitor actually stored. If a write is
 dropped, it is resent once.
 
+### Tray app (Windows, early)
+
+```
+cargo run --release -p gigabyte-monitor-control-tray
+```
+
+Click the tray icon for a flyout with brightness, contrast, picture mode, black equalizer, low
+blue light, overdrive, refresh-rate overlay, crosshair, volume, input and the KVM. Values load in
+the background when the panel opens; changes are written and read back as you move the controls.
+Click elsewhere or press Esc to hide it; right-click the icon to quit. Switching input or the KVM
+asks for a second click.
+
 ### Safety
 
 - `set kvm` moves the monitor's USB hub (keyboard, mouse **and this tool's control channel**) to the
@@ -71,6 +83,7 @@ dropped, it is resent once.
 | `src/monitor.rs` | `Monitor`: busy retries, timing, verified writes, capabilities |
 | `src/features.rs` | Named settings with codes, value names and safety classes |
 | `src/main.rs` | The `gigactl` CLI |
+| `tray/` | The Windows tray app (egui) |
 | `docs/` | Protocol spec and raw research output |
 | `research/powershell/` | The original PowerShell probes used to confirm the protocol |
 
