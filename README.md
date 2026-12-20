@@ -62,15 +62,19 @@ cargo run --release -p gigabyte-monitor-control-tray
 ```
 
 Click the tray icon for a flyout with brightness, contrast, picture mode, black equalizer, low
-blue light, overdrive, refresh-rate overlay, crosshair, volume, input and the KVM. Values load in
+blue light, overdrive, refresh-rate overlay, crosshair, input and the KVM, plus Windows' HDR and
+refresh-rate settings for the monitor. Values load in
 the background when the panel opens; changes are written and read back as you move the controls.
 Click elsewhere or press Esc to hide it; right-click the icon to quit. Switching input or the KVM
 asks for a second click. `--background` starts it with the panel closed.
 
-**HDR.** The panel's HDR switch is Windows' "Use HDR" for the monitor (the same as Win+Alt+B).
-While the monitor is in HDR mode it locks contrast, black equalizer, low blue light and some
-other picture settings, so the panel greys those out; turn HDR off to change them. (The monitor
-would still accept the writes, but not apply them until HDR is off.)
+**Windows section: HDR and refresh rate.** These are Windows' own display settings for the
+monitor (Settings → System → Display): "Use HDR" and the refresh rate. Refresh rates are shown
+rounded, as Windows Settings does (this M27Q's "144 Hz" is really 143.856 Hz). While the monitor
+is in HDR mode it locks contrast, black equalizer, low blue light and some other picture
+settings, so the panel greys those out; hover one to see why, and turn HDR off to change them.
+(The monitor would still accept the writes, but not apply them until HDR is off.)
+`--hdr [on|off]` and `--refresh [hz]` do the same from a command line.
 
 **Start at logon, elevated, without a UAC prompt each time:**
 
