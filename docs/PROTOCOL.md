@@ -230,7 +230,7 @@ firmware does not support reading it.
 | `4C` | S | Picture reset | `E0 4C 01` |
 | `50` `51` | G | Status block A / B (36-byte reads) | §6 |
 | `52` | S | Startup handshake (sent as `E0 52 01`) | unknown |
-| `53` | G | HDR active | 0/1 |
+| `53` | G | HDR active | 0/1. Follows the PC: 1 about 2 s after Windows turns HDR on, 0 after it turns it off. See "HDR mode locks" below |
 | `54` | S | **Sent before firmware flash** (`E0 54 10`), probably enters ISP mode | **never send this** |
 | `5E` | G | Model string (36-byte read) | `M27Q` / `M27Q_1` |
 | `5F`–`63` | S | **Virtual OSD joystick**: center / up / down / right / left | value 1 = press |
@@ -576,3 +576,16 @@ code or binaries are included in this repository. The .NET app can be inspected 
 `GetSocModel_VIA`, `GetCurrent_Status*`, KVM handlers), `GOSD.Crosshair`, `GOSD.KVMWindow` and
 `GOSD.HW`. Line numbers quoted above refer to one ILSpy 8.2 decompilation and will differ between
 builds.
+
+## HDR mode locks
+
+When the PC sends HDR, the monitor enters HDR mode (`E0 53` = 1) and its own menu greys out
+contrast, black equalizer, low blue light, color vibrance, sharpness and gamma (seen on an M27Q
+with F08). Picture mode, overdrive, crosshair and the refresh-rate overlay stay adjustable. OSD
+Sidekick also disables Aim Stabilizer and the PIP/PBP settings in HDR.
+
+The lock is only in the menu: DDC writes to these settings are still accepted and **read back
+with the new value**, so a read-back can't detect it. The monitor stores the value and doesn't
+apply it while in HDR. Tools should treat these settings as locked while `E0 53` = 1
+(`features::HDR_LOCKED`). HDR itself is switched by the PC (Windows: "Use HDR", Win+Alt+B; the
+display configuration API's `DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE`), not over DDC.

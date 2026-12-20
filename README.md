@@ -67,6 +67,11 @@ the background when the panel opens; changes are written and read back as you mo
 Click elsewhere or press Esc to hide it; right-click the icon to quit. Switching input or the KVM
 asks for a second click. `--background` starts it with the panel closed.
 
+**HDR.** The panel's HDR switch is Windows' "Use HDR" for the monitor (the same as Win+Alt+B).
+While the monitor is in HDR mode it locks contrast, black equalizer, low blue light and some
+other picture settings, so the panel greys those out; turn HDR off to change them. (The monitor
+would still accept the writes, but not apply them until HDR is off.)
+
 **Start at logon, elevated, without a UAC prompt each time:**
 
 ```powershell

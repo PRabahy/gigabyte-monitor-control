@@ -214,6 +214,10 @@ fn get(m: &mut Monitor, names: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn hdr_on(m: &mut Monitor) -> bool {
+    features::find("hdr").and_then(|f| read(m, f).ok().flatten()).is_some_and(|r| r.current == 1)
+}
+
 fn set(m: &mut Monitor, name: &str, value: &str, yes: bool) -> Result<()> {
     let f = features::find(name).with_context(|| format!("unknown setting '{name}' (see `gigactl features`)"))?;
     if f.access == Access::ReadOnly {
@@ -252,6 +256,13 @@ fn set(m: &mut Monitor, name: &str, value: &str, yes: bool) -> Result<()> {
             let r = m.set_vcp_verified(c, v)?;
             show(f, Some(r));
         }
+    }
+    if features::locked_by_hdr(f.name) && hdr_on(m) {
+        eprintln!(
+            "note: the monitor is in HDR mode, which locks {}: it stored the value but won't apply it \
+             until HDR is off (Windows: Win+Alt+B)",
+            f.name
+        );
     }
     Ok(())
 }

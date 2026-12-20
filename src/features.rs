@@ -100,6 +100,31 @@ pub static FEATURES: &[Feature] = &[
     f!("kvm-usb-c-input", E0(0x6C), "Video input paired with the USB-C upstream", INPUTS),
 ];
 
+/// Settings the monitor's own menu greys out while it is in HDR mode (`hdr` = 1, which happens
+/// when the PC sends HDR). The monitor still accepts and stores writes to them, reading the new
+/// value back, but doesn't apply them until HDR is off, so tools should treat them as locked.
+///
+/// Contrast, black equalizer, low blue light, color vibrance and gamma were seen greyed out on an
+/// M27Q (F08); Aim Stabilizer and the PIP/PBP settings are the ones OSD Sidekick disables in HDR.
+pub const HDR_LOCKED: &[&str] = &[
+    "contrast",
+    "black-eq",
+    "low-blue-light",
+    "vibrance",
+    "gamma",
+    "aim-stabilizer",
+    "pip-mode",
+    "pip-source",
+    "pip-size",
+    "pip-location",
+    "audio-switch",
+];
+
+/// Whether the monitor locks this setting while it is in HDR mode. See [`HDR_LOCKED`].
+pub fn locked_by_hdr(name: &str) -> bool {
+    HDR_LOCKED.contains(&name)
+}
+
 /// Sub-commands that are never read or written by this crate: firmware-update entry (`54`),
 /// crosshair bitmap upload (`36`), unexplained handshakes (`49`, `52`, `64`), multi-byte or
 /// action commands (`26`, `2A`, `4C`, `5F`–`63`).
@@ -149,6 +174,16 @@ mod tests {
                 assert!(!E0_NEVER_TOUCH.contains(&s), "{} uses a forbidden sub", a.name);
             }
         }
+    }
+
+    #[test]
+    fn hdr_locked_settings_exist() {
+        for name in HDR_LOCKED {
+            let f = find(name).unwrap_or_else(|| panic!("{name} is not a feature"));
+            assert_eq!(f.access, Access::ReadWrite, "{name}");
+        }
+        assert!(locked_by_hdr("contrast"));
+        assert!(!locked_by_hdr("brightness"));
     }
 
     #[test]

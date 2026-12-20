@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cputemp;
+mod hdr;
 mod icon;
 mod sensors;
 mod win;
@@ -36,11 +37,28 @@ const SHOWN: &[&str] = &[
     "kvm-enabled",
     "dashboard",
     "dashboard-location",
+    "hdr",
 ];
 
 const INPUTS: &[(u16, &str)] = &[(0, "HDMI 1"), (1, "HDMI 2"), (2, "DP")];
 
 fn main() -> eframe::Result {
+    // `--hdr status|on|off`: Windows' HDR switch for the monitor, without the UI.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--hdr") {
+        let model: Option<&str> = None; // the only HDR-capable display
+        match args.get(i + 1).map(String::as_str) {
+            Some("on") | Some("off") => {
+                let on = args[i + 1] == "on";
+                match hdr::set(model, on) {
+                    Ok(()) => println!("HDR switched {}", args[i + 1]),
+                    Err(e) => println!("error: {e}"),
+                }
+            }
+            _ => println!("{:?}", hdr::get(model)),
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--print-sensors") {
         let mut s = sensors::Sensors::new();
         println!("available: {:?}", s.available());
@@ -142,6 +160,17 @@ struct App {
     readings: Vec<(Stat, Option<i32>)>,
     /// Whether the startup check "overlay already on, so start feeding" has happened.
     feed_autostart_checked: bool,
+    /// The monitor's model name, to find its display in Windows.
+    model: Option<String>,
+    /// Windows' HDR state for the monitor's display (`None`: not found).
+    hdr_windows: Option<hdr::HdrState>,
+    /// An HDR switch is in progress.
+    hdr_switching: bool,
+    hdr_tx: Sender<Result<(), String>>,
+    hdr_rx: Receiver<Result<(), String>>,
+    /// Ask the monitor for its HDR state again at these times (it follows Windows' switch with a
+    /// delay).
+    hdr_rereads: Vec<Instant>,
     /// Started with `--background` (at logon): keep the panel closed until asked.
     background: bool,
     background_hidden: bool,
@@ -151,6 +180,8 @@ struct App {
 }
 
 const AUTOSTART_RETRY: Duration = Duration::from_secs(15);
+
+const LOCKED_HINT: &str = "Locked by the monitor while HDR is on";
 
 impl App {
     fn new(
@@ -193,6 +224,7 @@ impl App {
             win::round_corners(h);
         }
 
+        let (hdr_tx, hdr_rx) = mpsc::channel();
         let app = Self {
             _tray: tray,
             quit_id: quit.id().clone(),
@@ -215,6 +247,12 @@ impl App {
             feed_note: None,
             readings: Vec::new(),
             feed_autostart_checked: false,
+            model: None,
+            hdr_windows: hdr::get(None),
+            hdr_switching: false,
+            hdr_tx,
+            hdr_rx,
+            hdr_rereads: Vec::new(),
             background,
             background_hidden: false,
             autostart_retry: Instant::now() + AUTOSTART_RETRY,
@@ -238,6 +276,7 @@ impl App {
         if let Some(h) = self.hwnd {
             win::show(h);
         }
+        self.hdr_windows = hdr::get(self.model.as_deref());
         self.read_all();
     }
 
@@ -262,10 +301,30 @@ impl App {
     }
 
     fn handle_events(&mut self) {
+        while let Ok(r) = self.hdr_rx.try_recv() {
+            self.hdr_switching = false;
+            self.hdr_windows = hdr::get(self.model.as_deref());
+            match r {
+                Ok(()) => {
+                    // The monitor re-syncs and changes mode a few seconds later.
+                    let now = Instant::now();
+                    self.hdr_rereads = [2, 4, 7].map(|s| now + Duration::from_secs(s)).to_vec();
+                }
+                Err(e) => self.message = Some(e),
+            }
+        }
+        let now = Instant::now();
+        let before = self.hdr_rereads.len();
+        self.hdr_rereads.retain(|t| *t > now);
+        if self.hdr_rereads.len() < before {
+            let _ = self.cmd.send(Command::Read("hdr"));
+        }
         while let Ok(e) = self.events.try_recv() {
             match e {
                 Event::Connected { model, firmware } => {
                     self.monitor = Some(format!("{model}  ·  F{firmware:02}"));
+                    self.hdr_windows = hdr::get(Some(&model));
+                    self.model = Some(model);
                     self.message = None;
                 }
                 Event::Disconnected(msg) => {
@@ -358,10 +417,16 @@ impl App {
         }
     }
 
+    /// The monitor is in HDR mode and its menu locks this setting.
+    fn locked(&self, name: &str) -> bool {
+        features::locked_by_hdr(name) && self.get("hdr").and_then(|s| s.value) == Some(1)
+    }
+
     fn slider(&mut self, ui: &mut egui::Ui, name: &'static str, label: &str) {
         let Some((cur, max)) = self.row_start(ui, name, label) else { return };
         let mut v = cur;
-        ui.add(egui::Slider::new(&mut v, 0..=max));
+        ui.add_enabled(!self.locked(name), egui::Slider::new(&mut v, 0..=max))
+            .on_disabled_hover_text(LOCKED_HINT);
         ui.end_row();
         if v != cur {
             self.set(name, v);
@@ -371,7 +436,8 @@ impl App {
     fn toggle_row(&mut self, ui: &mut egui::Ui, name: &'static str, label: &str) {
         let Some((cur, _)) = self.row_start(ui, name, label) else { return };
         let mut on = cur != 0;
-        ui.checkbox(&mut on, "");
+        ui.add_enabled(!self.locked(name), egui::Checkbox::without_text(&mut on))
+            .on_disabled_hover_text(LOCKED_HINT);
         ui.end_row();
         if on != (cur != 0) {
             self.set(name, on as u16);
@@ -382,15 +448,48 @@ impl App {
     fn steps(&mut self, ui: &mut egui::Ui, name: &'static str, label: &str, label_of: fn(u16) -> String) {
         let Some((cur, max)) = self.row_start(ui, name, label) else { return };
         let mut v = cur;
+        let enabled = !self.locked(name);
         ui.horizontal(|ui| {
-            for i in 0..=max.min(10) {
-                ui.selectable_value(&mut v, i, label_of(i));
-            }
+            ui.add_enabled_ui(enabled, |ui| {
+                for i in 0..=max.min(10) {
+                    ui.selectable_value(&mut v, i, label_of(i));
+                }
+            })
+            .response
+            .on_disabled_hover_text(LOCKED_HINT);
         });
         ui.end_row();
         if v != cur {
             self.set(name, v);
         }
+    }
+
+    /// Windows' "Use HDR" switch for this monitor. While the monitor is in HDR mode, the
+    /// settings it locks are greyed out below.
+    fn hdr_row(&mut self, ui: &mut egui::Ui) {
+        let Some(state) = self.hdr_windows.filter(|s| s.supported) else { return };
+        ui.label("HDR");
+        ui.horizontal(|ui| {
+            let mut on = state.on;
+            let r = ui
+                .add_enabled(!self.hdr_switching, egui::Checkbox::without_text(&mut on))
+                .on_hover_text("Windows' Use HDR switch (Win+Alt+B). HDR locks contrast, black \
+                                equalizer, low blue light and other picture settings on the monitor.");
+            if self.hdr_switching {
+                ui.spinner();
+            } else if self.get("hdr").and_then(|s| s.value) == Some(1) {
+                ui.weak("some settings locked");
+            }
+            if r.changed() {
+                self.hdr_switching = true;
+                let (tx, model, ctx) = (self.hdr_tx.clone(), self.model.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(hdr::set(model.as_deref(), on));
+                    ctx.request_repaint();
+                });
+            }
+        });
+        ui.end_row();
     }
 
     fn picture_mode(&mut self, ui: &mut egui::Ui) {
@@ -557,6 +656,9 @@ impl eframe::App for App {
             }
         }
         self.handle_events();
+        if let Some(next) = self.hdr_rereads.iter().min() {
+            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
+        }
         if !self.feed_autostart_checked {
             let now = Instant::now();
             if now >= self.autostart_retry {
@@ -609,6 +711,7 @@ impl eframe::App for App {
                 };
                 egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     heading(ui, "Picture");
+                    self.hdr_row(ui);
                     self.slider(ui, "brightness", "Brightness");
                     self.slider(ui, "contrast", "Contrast");
                     self.picture_mode(ui);
