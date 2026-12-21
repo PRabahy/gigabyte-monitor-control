@@ -6,6 +6,7 @@
 mod cputemp;
 mod display;
 mod icon;
+mod instance;
 mod sensors;
 mod win;
 mod worker;
@@ -43,7 +44,7 @@ const INPUTS: &[(u16, &str)] = &[(0, "HDMI 1"), (1, "HDMI 2"), (2, "DP")];
 
 fn main() -> eframe::Result {
     // `--hdr [on|off]` and `--refresh [hz]`: Windows' display settings for the monitor, without
-    // the UI (finds it as the only display, or the only HDR-capable one).
+    // the UI (finds it as the only Gigabyte display).
     let args: Vec<String> = std::env::args().collect();
     let arg_after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned());
     if let Some(v) = arg_after("--hdr") {
@@ -94,6 +95,10 @@ fn main() -> eframe::Result {
     }
     // `--background`: start in the tray without opening the panel (used by the logon task).
     let background = std::env::args().any(|a| a == "--background");
+    // Already running? Then that copy opens its panel instead.
+    if !instance::claim(!background) {
+        return Ok(());
+    }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gigabyte Monitor Control")
@@ -140,12 +145,27 @@ enum Confirm {
     Kvm,
 }
 
+/// A line shown at the top of the panel.
+struct Message {
+    text: String,
+    /// When it goes away; `None` stays until the monitor connects.
+    until: Option<Instant>,
+}
+
+/// How long a warning stays up.
+const WARNING_FOR: Duration = Duration::from_secs(10);
+/// Quit anyway if the monitor takes longer than this to turn its dashboard off.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(8);
+
 struct App {
-    _tray: TrayIcon,
+    /// `None` once quitting.
+    tray: Option<TrayIcon>,
     quit_id: MenuId,
     open_id: MenuId,
     tray_rx: Receiver<TrayIconEvent>,
     menu_rx: Receiver<MenuEvent>,
+    /// Another start of the app asked this one to open.
+    open_rx: Receiver<()>,
     cmd: Sender<Command>,
     events: Receiver<Event>,
     hwnd: Option<win::Hwnd>,
@@ -153,7 +173,7 @@ struct App {
     settings: HashMap<&'static str, Setting>,
     monitor: Option<String>,
     busy: bool,
-    message: Option<String>,
+    message: Option<Message>,
     confirm: Option<Confirm>,
 
     placed: bool,
@@ -228,6 +248,14 @@ impl App {
         let c = ctx.clone();
         let (cmd, events) = worker::spawn(move || c.request_repaint());
 
+        let (open_tx, open_rx) = mpsc::channel();
+        let c = ctx.clone();
+        instance::on_open_request(move || {
+            let _ = open_tx.send(());
+            c.request_repaint();
+        });
+        let resume_dashboard = instance::take_dashboard();
+
         let hwnd = win::from_handle(cc);
         if let Some(h) = hwnd {
             win::round_corners(h);
@@ -235,11 +263,12 @@ impl App {
 
         let (display_tx, display_rx) = mpsc::channel();
         let app = Self {
-            _tray: tray,
+            tray: Some(tray),
             quit_id: quit.id().clone(),
             open_id: open.id().clone(),
             tray_rx,
             menu_rx,
+            open_rx,
             cmd,
             events,
             hwnd,
@@ -251,11 +280,11 @@ impl App {
             placed: false,
             was_focused: false,
             hidden_at: None,
-            feed: false,
+            feed: resume_dashboard,
             feed_stats: Vec::new(),
             feed_note: None,
             readings: Vec::new(),
-            feed_autostart_checked: false,
+            feed_autostart_checked: resume_dashboard,
             model: None,
             win_hdr: display::hdr(None),
             win_refresh: display::refresh(None),
@@ -267,6 +296,9 @@ impl App {
             background_hidden: false,
             autostart_retry: Instant::now() + AUTOSTART_RETRY,
         };
+        if resume_dashboard {
+            let _ = app.cmd.send(Command::Feed(true));
+        }
         app.read_all();
         Ok(app)
     }
@@ -299,6 +331,27 @@ impl App {
         self.confirm = None;
     }
 
+    fn warn(&mut self, text: String) {
+        self.message = Some(Message { text, until: Some(Instant::now() + WARNING_FOR) });
+    }
+
+    /// Leave cleanly: figures nobody updates any more shouldn't stay on the monitor.
+    fn quit(&mut self) {
+        if self.tray.take().is_none() {
+            return; // already quitting
+        }
+        self.hide();
+        instance::release();
+        if self.feed {
+            instance::remember_dashboard();
+        }
+        let _ = self.cmd.send(Command::Quit); // answered with `Event::Stopped`
+        std::thread::spawn(|| {
+            std::thread::sleep(QUIT_TIMEOUT);
+            std::process::exit(0);
+        });
+    }
+
     fn toggle(&mut self) {
         let visible = self.hwnd.is_none_or(win::is_visible);
         // A click on the tray icon first takes focus away, which already hid the panel.
@@ -320,7 +373,7 @@ impl App {
                     let now = Instant::now();
                     self.hdr_rereads = [2, 4, 7].map(|s| now + Duration::from_secs(s)).to_vec();
                 }
-                Err(e) => self.message = Some(e),
+                Err(e) => self.warn(e),
             }
         }
         let now = Instant::now();
@@ -339,7 +392,7 @@ impl App {
                 }
                 Event::Disconnected(msg) => {
                     self.monitor = None;
-                    self.message = Some(msg);
+                    self.message = Some(Message { text: msg, until: None });
                 }
                 Event::Value { name, value } => {
                     if name == "dashboard" && !self.feed_autostart_checked {
@@ -370,12 +423,12 @@ impl App {
                         }
                         Err(msg) => {
                             s.desired = None;
-                            self.message = Some(msg);
+                            self.warn(msg);
                             let _ = self.cmd.send(Command::Read(name));
                         }
                     }
                 }
-                Event::Warning(msg) => self.message = Some(msg),
+                Event::Warning(msg) => self.warn(msg),
                 Event::Busy(b) => self.busy = b,
                 Event::Feed { on, stats, note } => {
                     self.feed = on;
@@ -386,6 +439,7 @@ impl App {
                     }
                 }
                 Event::Stats(r) => self.readings = r,
+                Event::Stopped => std::process::exit(0),
             }
         }
         while let Ok(e) = self.tray_rx.try_recv() {
@@ -393,12 +447,26 @@ impl App {
                 self.toggle();
             }
         }
+        while self.open_rx.try_recv().is_ok() {
+            self.show();
+        }
         while let Ok(e) = self.menu_rx.try_recv() {
             if e.id == self.quit_id {
-                // Dropping the tray icon removes it right away instead of leaving a ghost icon.
-                std::process::exit(0);
+                self.quit();
             } else if e.id == self.open_id {
                 self.show();
+            }
+        }
+    }
+
+    /// Drop a warning whose time is up, and come back for one that is still showing.
+    fn expire_message(&mut self, ctx: &egui::Context) {
+        if let Some(until) = self.message.as_ref().and_then(|m| m.until) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.message = None;
+            } else {
+                ctx.request_repaint_after(left);
             }
         }
     }
@@ -693,6 +761,7 @@ impl eframe::App for App {
             }
         }
         self.handle_events();
+        self.expire_message(ctx);
         if let Some(next) = self.hdr_rereads.iter().min() {
             ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
@@ -738,6 +807,14 @@ impl eframe::App for App {
                 });
             });
             ui.separator();
+            // Above the scroll area, so it can't be pushed out of view.
+            if let Some(m) = &self.message {
+                ui.add(egui::Label::new(egui::RichText::new(&m.text).small().color(ui.visuals().warn_fg_color)).wrap());
+                if self.monitor.is_none() && ui.small_button("Retry").clicked() {
+                    self.read_all();
+                }
+                ui.separator();
+            }
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().slider_width = 120.0;
@@ -778,14 +855,6 @@ impl eframe::App for App {
                 }
                 self.confirm_box(ui);
             });
-
-            if let Some(msg) = &self.message {
-                ui.separator();
-                ui.small(msg.as_str());
-                if self.monitor.is_none() && ui.small_button("Retry").clicked() {
-                    self.read_all();
-                }
-            }
         });
     }
 }

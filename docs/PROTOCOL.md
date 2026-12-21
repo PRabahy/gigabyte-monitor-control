@@ -577,6 +577,14 @@ code or binaries are included in this repository. The .NET app can be inspected 
 `GOSD.HW`. Line numbers quoted above refer to one ILSpy 8.2 decompilation and will differ between
 builds.
 
+## More than one program at a time
+
+An `E0` reply doesn't name the sub-command it answers, and the bridge hands the latest reply to
+whoever reads next. Two programs that interleave therefore get each other's values without any
+error: in a test on an M27Q, 47 of 104 reads were wrong with two readers running at once. Hold a
+system-wide lock from sending a request until its reply is read (this project uses the Windows
+mutex `Global\gigabyte-monitor-control-<device>`); with it the same test gave 0 of 104.
+
 ## HDR mode locks
 
 When the PC sends HDR, the monitor enters HDR mode (`E0 53` = 1) and its own menu greys out
@@ -585,7 +593,7 @@ with F08). Picture mode, overdrive, crosshair and the refresh-rate overlay stay 
 Sidekick also disables Aim Stabilizer and the PIP/PBP settings in HDR.
 
 The lock is only in the menu: DDC writes to these settings are still accepted and **read back
-with the new value**, so a read-back can't detect it. The monitor stores the value and doesn't
-apply it while in HDR. Tools should treat these settings as locked while `E0 53` = 1
-(`features::HDR_LOCKED`). HDR itself is switched by the PC (Windows: "Use HDR", Win+Alt+B; the
+with the new value**, so a read-back can't detect it. Whether such a write changes the picture
+while in HDR hasn't been checked. Tools should treat these settings as locked while `E0 53` = 1
+(`features::HDR_LOCKED`). HDR itself is switched by the PC (Windows: "Use HDR"; the
 display configuration API's `DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE`), not over DDC.

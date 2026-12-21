@@ -259,8 +259,8 @@ fn set(m: &mut Monitor, name: &str, value: &str, yes: bool) -> Result<()> {
     }
     if features::locked_by_hdr(f.name) && hdr_on(m) {
         eprintln!(
-            "note: the monitor is in HDR mode, which locks {}: it stored the value but won't apply it \
-             until HDR is off (Windows: Win+Alt+B)",
+            "note: the monitor is in HDR mode, where its menu locks {}; it stored the value, but you \
+             may not see a change until HDR is off (Windows Settings, System, Display)",
             f.name
         );
     }
@@ -275,7 +275,7 @@ fn scan(m: &mut Monitor, csv: Option<&std::path::Path>) -> Result<()> {
             continue;
         }
         let row = match m.transact_raw(&ddc::get_e0(sub), 12) {
-            Ok(buf) => match ddc::parse_reply(&buf, 1) {
+            Ok(buf) => match ddc::parse_reply(&buf, m.bridge().reply_prefix()) {
                 Ok(ddc::Reply::Vcp(v)) if v.e0_handled() => ("handled".into(), Some(v)),
                 Ok(ddc::Reply::Vcp(_)) => ("not handled".into(), None),
                 Ok(other) => (format!("unexpected {other:?}"), None),

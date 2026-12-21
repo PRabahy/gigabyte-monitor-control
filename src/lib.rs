@@ -15,6 +15,7 @@ pub mod dashboard;
 pub mod ddc;
 pub mod features;
 pub mod monitor;
+pub mod sync;
 pub mod usb;
 
 pub use monitor::{BridgeKind, Monitor, Timing};
@@ -36,6 +37,8 @@ pub enum Error {
     Corrupt(ddc::ParseError),
     #[error("the monitor stayed busy (DDC/CI null replies)")]
     Busy,
+    #[error("another program is using the monitor's control channel; try again")]
+    InUse,
     #[error("unexpected reply: {0}")]
     Unexpected(String),
     #[error("not supported by this monitor: {0}")]

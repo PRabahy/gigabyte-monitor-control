@@ -24,6 +24,23 @@ pub struct Refresh {
     pub available: Vec<u32>,
 }
 
+/// Which of Windows' displays is the monitor, given each one's name and whether it is a Gigabyte.
+///
+/// With a model name (`M27Q`, or `M27Q_1` for some builds), only a display of that name will do;
+/// without one, the only Gigabyte display. Never anything else: if the monitor is showing another
+/// computer, this PC's remaining display must be left alone. `None` also when two would match.
+fn pick(displays: &[(&str, bool)], model: Option<&str>) -> Option<usize> {
+    let only = |test: &dyn Fn(&str) -> bool| {
+        let mut it = displays.iter().enumerate().filter(|(_, (n, gigabyte))| *gigabyte && test(n)).map(|(i, _)| i);
+        it.next().filter(|_| it.next().is_none())
+    };
+    let Some(model) = model.map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()) else {
+        return only(&|_| true);
+    };
+    let base = model.split('_').next().unwrap_or(&model);
+    only(&|n| n.trim().eq_ignore_ascii_case(base)).or_else(|| only(&|n| n.to_ascii_lowercase().contains(base)))
+}
+
 /// Sort, dedupe, and drop a rate when the next whole number is also listed (59 next to 60 is
 /// the 59.94 Hz version of the same mode).
 pub fn merge_rates(mut rates: Vec<u32>) -> Vec<u32> {
@@ -36,6 +53,24 @@ pub fn merge_rates(mut rates: Vec<u32>) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    use super::pick;
+
+    #[test]
+    fn picks_only_the_monitor_itself() {
+        let both = [("DELL U2720Q", false), ("M27Q", true)];
+        assert_eq!(pick(&both, Some("M27Q")), Some(1));
+        assert_eq!(pick(&both, Some("M27Q_1")), Some(1));
+        assert_eq!(pick(&both, None), Some(1));
+        // The monitor shows another computer: leave the other displays alone.
+        assert_eq!(pick(&[("DELL U2720Q", false)], Some("M27Q")), None);
+        assert_eq!(pick(&[("DELL U2720Q", false)], None), None);
+        assert_eq!(pick(&[("M32U", true)], Some("M27Q")), None);
+        // Exact names win; two of the same can't be told apart.
+        assert_eq!(pick(&[("M27Q X", true), ("M27Q", true)], Some("M27Q")), Some(1));
+        assert_eq!(pick(&[("M27Q", true), ("M27Q", true)], Some("M27Q")), None);
+        assert_eq!(pick(&[("Gigabyte M27Q", true)], Some("M27Q")), Some(0));
+    }
+
     #[test]
     fn merges_fractional_duplicates() {
         assert_eq!(super::merge_rates(vec![144, 60, 59, 120, 119, 60]), vec![60, 120, 144]);
@@ -83,10 +118,15 @@ mod imp {
         EnumDisplaySettingsW,
     };
 
+    /// Gigabyte's EDID maker code, "GBT" (five bits a letter), in the byte order Windows uses.
+    const GBT: u16 = ((7u16 << 10) | (2 << 5) | 20).swap_bytes();
+
     struct Target {
         adapter: LUID,
         id: u32,
         name: String,
+        /// Made by Gigabyte, going by its EDID.
+        gigabyte: bool,
         /// GDI device name of the source driving it, like `\\.\DISPLAY1`, NUL-terminated.
         gdi: Vec<u16>,
         hdr: HdrState,
@@ -129,6 +169,7 @@ mod imp {
                     adapter,
                     id,
                     name: String::new(),
+                    gigabyte: false,
                     gdi: Vec::new(),
                     hdr: HdrState { supported: false, on: false },
                     rate: None,
@@ -141,6 +182,7 @@ mod imp {
                 name.header = header(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, size_of_val(&name), adapter, id);
                 if DisplayConfigGetDeviceInfo(&mut name.header) == 0 {
                     t.name = String::from_utf16_lossy(until_nul(&name.monitorFriendlyDeviceName));
+                    t.gigabyte = name.edidManufactureId == GBT;
                 }
                 let mut src: DISPLAYCONFIG_SOURCE_DEVICE_NAME = std::mem::zeroed();
                 src.header = header(
@@ -165,23 +207,12 @@ mod imp {
         out
     }
 
-    /// The monitor's display: the one Windows names like the monitor's model; failing that, the
-    /// only HDR-capable display, or the only display.
+    /// The monitor's display among Windows' active ones (see [`super::pick`]).
     fn find(model: Option<&str>) -> Option<Target> {
         let mut all = targets();
-        if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty())
-            && let Some(i) = all.iter().position(|t| t.name.trim().eq_ignore_ascii_case(m))
-        {
-            return Some(all.swap_remove(i));
-        }
-        if all.len() == 1 {
-            return all.pop();
-        }
-        let mut capable = all.into_iter().filter(|t| t.hdr.supported);
-        match (capable.next(), capable.next()) {
-            (Some(t), None) => Some(t),
-            _ => None,
-        }
+        let names: Vec<(&str, bool)> = all.iter().map(|t| (t.name.as_str(), t.gigabyte)).collect();
+        let i = super::pick(&names, model)?;
+        Some(all.swap_remove(i))
     }
 
     /// Windows' HDR state for the monitor, or `None` if its display can't be found.
@@ -207,6 +238,9 @@ mod imp {
     }
 
     fn current_mode(gdi: &[u16]) -> Option<DEVMODEW> {
+        if gdi.is_empty() {
+            return None; // Windows didn't name the device; there is no string to pass on
+        }
         unsafe {
             let mut dm: DEVMODEW = std::mem::zeroed();
             dm.dmSize = size_of::<DEVMODEW>() as u16;

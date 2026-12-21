@@ -4,6 +4,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use crate::ddc::{self, Reply, VcpReply};
+use crate::sync::{BusGuard, BusLock};
 use crate::usb::{self, DeviceInfo, UsbControl, VIA_PID_8883, VIA_PID_8886, VIA_VID};
 use crate::Error;
 
@@ -16,6 +17,8 @@ const REQ_WRITE: u8 = 0xB2;
 /// wIndex of a read: the DDC/CI read address.
 const READ_INDEX: u16 = 0x6F;
 const USB_TIMEOUT: Duration = Duration::from_millis(1000);
+/// How long to wait for another program's exchange. One takes about a second at most.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which bridge chip the monitor uses. Decides the read request and reply layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +38,7 @@ impl BridgeKind {
         }
     }
 
+    /// The USB request that reads a reply.
     fn read_request(self) -> u8 {
         match self {
             Self::Via8883 => 0xA2,
@@ -43,7 +47,7 @@ impl BridgeKind {
     }
 
     /// Bytes the bridge puts before the DDC/CI reply.
-    fn reply_prefix(self) -> usize {
+    pub fn reply_prefix(self) -> usize {
         match self {
             Self::Via8883 => 1,
             Self::Via8886 => 0,
@@ -88,6 +92,8 @@ pub struct Monitor {
     usb: Box<dyn UsbControl>,
     kind: BridgeKind,
     info: DeviceInfo,
+    /// Shared with other programs; `None` for test transports.
+    lock: Option<BusLock>,
     pub timing: Timing,
 }
 
@@ -100,7 +106,8 @@ impl Monitor {
     pub fn open(info: &DeviceInfo) -> Result<Self, Error> {
         let kind = BridgeKind::from_ids(info.vid, info.pid)
             .ok_or_else(|| Error::Usb(format!("{:04x}:{:04x} is not a known bridge", info.vid, info.pid)))?;
-        Ok(Self { usb: usb::open(info)?, kind, info: info.clone(), timing: Timing::default() })
+        let lock = BusLock::new(info.path.trim_start_matches(r"\\.\"))?;
+        Ok(Self { usb: usb::open(info)?, kind, info: info.clone(), lock: Some(lock), timing: Timing::default() })
     }
 
     /// Open the first bridge found, or the one at `path` if given.
@@ -115,7 +122,7 @@ impl Monitor {
 
     /// Build a monitor on top of any [`UsbControl`] (used by tests).
     pub fn with_transport(usb: Box<dyn UsbControl>, kind: BridgeKind, info: DeviceInfo) -> Self {
-        Self { usb, kind, info, timing: Timing::default() }
+        Self { usb, kind, info, lock: None, timing: Timing::default() }
     }
 
     pub fn device(&self) -> &DeviceInfo {
@@ -124,6 +131,11 @@ impl Monitor {
 
     pub fn bridge(&self) -> BridgeKind {
         self.kind
+    }
+
+    /// Take the lock for one exchange: a request with its reply, or a write with its settle time.
+    fn lock(&self) -> Result<Option<BusGuard>, Error> {
+        self.lock.as_ref().map(|l| l.acquire(LOCK_TIMEOUT)).transpose()
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
@@ -138,6 +150,7 @@ impl Monitor {
             if attempt > 0 {
                 sleep(self.timing.busy_retry);
             }
+            let _guard = self.lock()?;
             self.send(frame)?;
             sleep(self.timing.write_to_read);
             let mut buf = vec![0u8; len];
@@ -202,6 +215,7 @@ impl Monitor {
 
     /// Set a standard MCCS VCP code. Not verified; call [`Monitor::get_vcp`] to check.
     pub fn set_vcp(&mut self, code: u8, value: u16) -> Result<(), Error> {
+        let _guard = self.lock()?;
         self.send(&ddc::set_vcp(code, value))?;
         sleep(self.timing.vcp_settle);
         Ok(())
@@ -209,6 +223,7 @@ impl Monitor {
 
     /// Set a Gigabyte `E0 <sub>` setting and wait for the display to settle. Not verified.
     pub fn set_e0(&mut self, sub: u8, value: u8) -> Result<(), Error> {
+        let _guard = self.lock()?;
         self.send(&ddc::set_e0(sub, value))?;
         sleep(self.timing.e0_settle);
         Ok(())
@@ -243,6 +258,7 @@ impl Monitor {
     /// Push one Dashboard figure (`None` shows it as unavailable). Write-only: the monitor has no
     /// way to read it back.
     pub fn push_dashboard(&mut self, stat: crate::dashboard::Stat, value: Option<i32>) -> Result<(), Error> {
+        let _guard = self.lock()?;
         self.send(&crate::dashboard::push_frame(stat, value))?;
         sleep(self.timing.dashboard_gap);
         Ok(())

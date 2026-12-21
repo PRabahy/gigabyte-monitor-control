@@ -31,6 +31,8 @@ pub enum Command {
     Set(&'static str, u16),
     /// Start or stop feeding PC stats to the monitor's Dashboard overlay.
     Feed(bool),
+    /// Turn the overlay off if it is being fed (its figures would freeze), then stop.
+    Quit,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +50,8 @@ pub enum Event {
     Feed { on: bool, stats: Vec<Stat>, note: Option<String> },
     /// The latest readings, sent about once a second while feeding.
     Stats(Vec<(Stat, Option<i32>)>),
+    /// The answer to [`Command::Quit`]; nothing follows.
+    Stopped,
 }
 
 /// State of the dashboard feed while it runs.
@@ -55,6 +59,8 @@ struct Feed {
     sensors: Sensors,
     /// Monitor side prepared (overlay on, items shown/hidden to match the sensors).
     ready: bool,
+    /// While not ready: don't try again before this.
+    retry_at: Option<Instant>,
     pending: VecDeque<(Stat, Option<i32>)>,
     last_sample: Option<Instant>,
     sent: HashMap<Stat, (Option<i32>, Instant)>,
@@ -62,15 +68,25 @@ struct Feed {
 
 impl Feed {
     fn new() -> Self {
-        Self { sensors: Sensors::new(), ready: false, pending: VecDeque::new(), last_sample: None, sent: HashMap::new() }
+        Self { sensors: Sensors::new(), ready: false, retry_at: None, pending: VecDeque::new(), last_sample: None, sent: HashMap::new() }
     }
 
     /// How long until the feed has something to do.
     fn wait(&self) -> Duration {
-        if !self.pending.is_empty() || !self.ready {
+        if !self.ready {
+            return self.retry_at.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+        }
+        if !self.pending.is_empty() {
             return Duration::ZERO;
         }
         self.last_sample.map_or(Duration::ZERO, |t| SAMPLE_EVERY.saturating_sub(t.elapsed()))
+    }
+
+    /// The monitor side needs setting up (again), after `delay`.
+    fn unprepare(&mut self, delay: Option<Duration>) {
+        self.ready = false;
+        self.pending.clear();
+        self.retry_at = delay.map(|d| Instant::now() + d);
     }
 
     /// The next value to push, sampling the sensors when a new round is due.
@@ -161,13 +177,24 @@ fn run(rx: Receiver<Command>, tx: Sender<Event>, wake: impl Fn()) {
         while let Some(i) = queue.iter().position(|c| matches!(c, Command::Feed(_))) {
             let Some(Command::Feed(on)) = queue.remove(i) else { unreachable!() };
             match (on, feed.is_some()) {
-                (true, false) => feed = Some(Feed::new()),
+                (true, false) => {
+                    feed = Some(Feed::new());
+                    // On from now, even if the monitor isn't ready for it yet.
+                    send(Event::Feed { on: true, stats: Vec::new(), note: None });
+                }
                 (false, true) => {
                     feed = None;
                     send(Event::Feed { on: false, stats: Vec::new(), note: None });
                 }
                 _ => {}
             }
+        }
+        if queue.contains(&Command::Quit) {
+            if let (Some(m), Some(_)) = (monitor.as_mut(), &feed) {
+                let _ = m.set_e0_verified(0x18, 0);
+            }
+            send(Event::Stopped);
+            return;
         }
         // Writes go ahead of pending reads so the UI feels immediate.
         let next = queue.iter().position(|c| matches!(c, Command::Set(..))).unwrap_or(0);
@@ -187,6 +214,9 @@ fn run(rx: Receiver<Command>, tx: Sender<Event>, wake: impl Fn()) {
                     (Ok(model), Ok(firmware)) => {
                         send(Event::Connected { model, firmware });
                         monitor = Some(m);
+                        if let Some(f) = feed.as_mut() {
+                            f.retry_at = None;
+                        }
                     }
                     (Err(e), _) | (_, Err(e)) => send(Event::Disconnected(e.to_string())),
                 },
@@ -195,10 +225,7 @@ fn run(rx: Receiver<Command>, tx: Sender<Event>, wake: impl Fn()) {
         }
         let Some(m) = monitor.as_mut() else {
             if let Some(f) = feed.as_mut() {
-                // Nothing to push to; try again at the next round.
-                f.pending.clear();
-                f.ready = true;
-                f.last_sample = Some(Instant::now());
+                f.unprepare(Some(RECONNECT_EVERY)); // nothing to push to
             }
             if cmd.is_some() {
                 send(Event::Busy(!queue.is_empty()));
@@ -209,14 +236,14 @@ fn run(rx: Receiver<Command>, tx: Sender<Event>, wake: impl Fn()) {
         let lost = match cmd {
             Some(Command::Read(name)) => read_one(m, name, &send),
             Some(Command::Set(name, value)) => set(m, name, value, &send),
-            Some(Command::Feed(_)) => None,
+            Some(Command::Feed(_) | Command::Quit) => None, // handled above
             None => feed.as_mut().and_then(|f| feed_step(f, m, &send)),
         };
         if let Some(e) = lost {
             send(Event::Disconnected(e.to_string()));
             monitor = None;
             if let Some(f) = feed.as_mut() {
-                f.ready = false; // set the overlay up again after reconnecting
+                f.unprepare(None); // set the overlay up again after reconnecting
             }
         }
         if cmd.is_some() {
@@ -228,14 +255,16 @@ fn run(rx: Receiver<Command>, tx: Sender<Event>, wake: impl Fn()) {
 /// One unit of dashboard work. Returns an error only when the connection is gone.
 fn feed_step(f: &mut Feed, m: &mut Monitor, send: &impl Fn(Event)) -> Option<Error> {
     if !f.ready {
+        if !f.wait().is_zero() {
+            return None;
+        }
         return match f.prepare(m, send) {
             Ok(()) => None,
             Err(e) if is_connection_error(&e) => Some(e),
             Err(e) => {
                 // Busy or asleep: try again in a moment.
                 send(Event::Warning(format!("Dashboard: {e}")));
-                f.last_sample = Some(Instant::now());
-                f.ready = true;
+                f.unprepare(Some(RECONNECT_EVERY));
                 None
             }
         };
@@ -257,6 +286,7 @@ fn enqueue(queue: &mut VecDeque<Command>, c: Command) {
         Command::Set(name, _) => queue.retain(|q| !matches!(q, Command::Set(n, _) if n == name)),
         Command::Read(name) => queue.retain(|q| !matches!(q, Command::Read(n) if n == name)),
         Command::Feed(_) => queue.retain(|q| !matches!(q, Command::Feed(_))),
+        Command::Quit => {}
     }
     queue.push_back(c);
 }
@@ -317,6 +347,62 @@ fn set(m: &mut Monitor, name: &'static str, value: u16, send: &impl Fn(Event)) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gigabyte_monitor_control::BridgeKind;
+    use gigabyte_monitor_control::ddc;
+    use gigabyte_monitor_control::usb::{DeviceInfo, UsbControl};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A monitor that is busy (null replies) until `awake`, then reports every setting as 1.
+    struct Sleepy(Arc<AtomicBool>);
+
+    impl UsbControl for Sleepy {
+        fn control_out(&mut self, _: u8, _: u8, _: u16, _: u16, d: &[u8], _: Duration) -> Result<usize, Error> {
+            Ok(d.len())
+        }
+        fn control_in(&mut self, _: u8, _: u8, _: u16, _: u16, buf: &mut [u8], _: Duration) -> Result<usize, Error> {
+            let mut r = if self.0.load(Ordering::SeqCst) {
+                vec![0x6F, 0x6E, 0x88, 0x02, 0, 0xFE, 1, 0, 1, 0, 1, 0]
+            } else {
+                vec![0x6F, 0x6E, 0x80, 0xBE, 0, 0, 0, 0, 0, 0, 0, 0]
+            };
+            if r[2] == 0x88 {
+                r[11] = ddc::checksum(ddc::HOST_VIRTUAL_ADDR, &r[1..11]);
+            }
+            buf.copy_from_slice(&r);
+            Ok(r.len())
+        }
+    }
+
+    #[test]
+    fn feed_setup_is_retried_until_the_monitor_answers() {
+        let awake = Arc::new(AtomicBool::new(false));
+        let info = DeviceInfo { path: "test".into(), vid: 0x2109, pid: 0x8883 };
+        let mut m = Monitor::with_transport(Box::new(Sleepy(awake.clone())), BridgeKind::Via8883, info);
+        let t = &mut m.timing;
+        for d in [&mut t.write_to_read, &mut t.after_transaction, &mut t.busy_retry, &mut t.vcp_settle, &mut t.e0_settle, &mut t.dashboard_gap] {
+            *d = Duration::ZERO;
+        }
+        let events = RefCell::new(Vec::new());
+        let send = |e| events.borrow_mut().push(e);
+        let mut f = Feed::new();
+
+        assert!(feed_step(&mut f, &mut m, &send).is_none());
+        assert!(!f.ready, "a failed setup must not count as done");
+        assert!(!f.wait().is_zero(), "and must not be retried in a busy loop");
+        assert!(matches!(events.borrow()[..], [Event::Warning(_)]));
+
+        // Too early: nothing happens.
+        assert!(feed_step(&mut f, &mut m, &send).is_none());
+        assert_eq!(events.borrow().len(), 1);
+
+        // Once due, setup runs again and gets an answer this time.
+        awake.store(true, Ordering::SeqCst);
+        f.retry_at = None;
+        assert!(feed_step(&mut f, &mut m, &send).is_none());
+        assert!(matches!(events.borrow()[1], Event::Value { name: "dashboard", .. }));
+    }
 
     #[test]
     fn enqueue_keeps_only_the_latest_set_per_setting() {

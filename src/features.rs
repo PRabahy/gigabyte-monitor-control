@@ -101,8 +101,8 @@ pub static FEATURES: &[Feature] = &[
 ];
 
 /// Settings the monitor's own menu greys out while it is in HDR mode (`hdr` = 1, which happens
-/// when the PC sends HDR). The monitor still accepts and stores writes to them, reading the new
-/// value back, but doesn't apply them until HDR is off, so tools should treat them as locked.
+/// when the PC sends HDR). The monitor still accepts writes to them and reads the new value back;
+/// whether that changes the picture during HDR is unchecked, so tools should treat them as locked.
 ///
 /// Contrast, black equalizer, low blue light, color vibrance and gamma were seen greyed out on an
 /// M27Q (F08); Aim Stabilizer and the PIP/PBP settings are the ones OSD Sidekick disables in HDR.

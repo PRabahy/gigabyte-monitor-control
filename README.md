@@ -21,15 +21,16 @@ The full reverse-engineered protocol, the live test log and the M27Q's supported
 ## Requirements
 
 - **Windows:** the bridge must use the libusb-win32 driver (`libusb0.sys`). Installing OSD
-  Sidekick sets this up. This tool talks to the driver directly (no DLL needed) and can run
-  alongside Sidekick.
+  Sidekick sets this up. This tool talks to the driver directly (no DLL needed). `gigactl` and
+  the tray app can be used at the same time: they take turns through a shared lock. Sidekick
+  doesn't know that lock, so close it while using this tool, or each may get the other's replies.
 - **Linux / macOS:** libusb-1.0 and permission to open the device (e.g. a udev rule for
   `2109:8883`). Untested.
 
 ## Build
 
 ```
-cargo install --git https://github.com/PRabahy/gigabyte-monitor-control
+cargo install --git https://github.com/PRabahy/gigabyte-monitor-control gigabyte-monitor-control
 ```
 
 or clone and `cargo build --release`. Either way the command is `gigactl`.
@@ -66,15 +67,18 @@ blue light, overdrive, refresh-rate overlay, crosshair, input and the KVM, plus 
 refresh-rate settings for the monitor. Values load in
 the background when the panel opens; changes are written and read back as you move the controls.
 Click elsewhere or press Esc to hide it; right-click the icon to quit. Switching input or the KVM
-asks for a second click. `--background` starts it with the panel closed.
+asks for a second click. `--background` starts it with the panel closed. Only one copy runs at a
+time; starting it again opens the panel of the running one.
 
 **Windows section: HDR and refresh rate.** These are Windows' own display settings for the
 monitor (Settings → System → Display): "Use HDR" and the refresh rate. Refresh rates are shown
 rounded, as Windows Settings does (this M27Q's "144 Hz" is really 143.856 Hz). While the monitor
 is in HDR mode it locks contrast, black equalizer, low blue light and some other picture
 settings, so the panel greys those out; hover one to see why, and turn HDR off to change them.
-(The monitor would still accept the writes, but not apply them until HDR is off.)
-`--hdr [on|off]` and `--refresh [hz]` do the same from a command line.
+(The monitor's own menu greys them out too. It still accepts writes to them over USB; whether
+those change the picture during HDR hasn't been checked.)
+`--hdr [on|off]` and `--refresh [hz]` do the same from a command line. The section only ever
+touches a display that Windows reports as a Gigabyte of the connected model.
 
 **Start at logon, elevated, without a UAC prompt each time:**
 
@@ -93,7 +97,8 @@ folder, never from `PATH`. Re-run the script after rebuilding to update the inst
 **PC stats on the monitor's Dashboard.** The OSD Dashboard can show CPU and GPU figures, but the
 monitor can't measure them: the PC has to send them. Tick "PC stats on monitor" and the tray app
 turns the overlay on and keeps it fed once a second, even while the panel is hidden. If the
-overlay is already on when the app starts, it starts feeding by itself.
+overlay is already on when the app starts, it starts feeding by itself. Quitting turns the overlay
+off, since its figures would freeze, and the next start turns it back on.
 
 | Stat | Source |
 |---|---|
@@ -137,6 +142,7 @@ the Ryzen temperature register, the same one Linux's `k10temp` driver reads.
 | `src/ddc.rs` | DDC/CI frame building and reply parsing |
 | `src/usb.rs` | Control transfers: libusb-win32 driver (Windows), rusb (others) |
 | `src/monitor.rs` | `Monitor`: busy retries, timing, verified writes, capabilities |
+| `src/sync.rs` | The lock that keeps programs from mixing up each other's replies |
 | `src/features.rs` | Named settings with codes, value names and safety classes |
 | `src/main.rs` | The `gigactl` CLI |
 | `tray/` | The Windows tray app (egui) |
