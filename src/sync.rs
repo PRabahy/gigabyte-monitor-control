@@ -135,6 +135,13 @@ mod imp {
         use super::*;
 
         #[test]
+        fn shared_permissions_are_built() {
+            // A mistake in the SDDL would silently fall back to the default permissions, and the
+            // elevated tray app would lock normal programs out.
+            with_shared_security(|sa| assert!(!sa.is_null()));
+        }
+
+        #[test]
         fn only_one_holder_at_a_time() {
             let name = format!("test-{}", std::process::id());
             let a = BusLock::new(&name).unwrap();

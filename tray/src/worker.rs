@@ -354,16 +354,28 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A monitor that is busy (null replies) until `awake`, then reports every setting as 1.
-    struct Sleepy(Arc<AtomicBool>);
+    /// A monitor that is busy (null replies) until `awake`. Its `E0` settings start at 1 and keep
+    /// what is written to them.
+    struct Sleepy {
+        awake: Arc<AtomicBool>,
+        values: HashMap<u8, u8>,
+        asked: u8,
+    }
 
     impl UsbControl for Sleepy {
         fn control_out(&mut self, _: u8, _: u8, _: u16, _: u16, d: &[u8], _: Duration) -> Result<usize, Error> {
+            // 6E 51 84 03 E0 <sub> <value> sets, 6E 51 8x 01 E0 .. <sub> gets.
+            if d[3] == 0x03 {
+                self.values.insert(d[5], d[6]);
+            } else {
+                self.asked = *d.last().unwrap();
+            }
             Ok(d.len())
         }
         fn control_in(&mut self, _: u8, _: u8, _: u16, _: u16, buf: &mut [u8], _: Duration) -> Result<usize, Error> {
-            let mut r = if self.0.load(Ordering::SeqCst) {
-                vec![0x6F, 0x6E, 0x88, 0x02, 0, 0xFE, 1, 0, 1, 0, 1, 0]
+            let v = *self.values.get(&self.asked).unwrap_or(&1);
+            let mut r = if self.awake.load(Ordering::SeqCst) {
+                vec![0x6F, 0x6E, 0x88, 0x02, 0, 0xFE, 1, 0, 1, 0, v, 0]
             } else {
                 vec![0x6F, 0x6E, 0x80, 0xBE, 0, 0, 0, 0, 0, 0, 0, 0]
             };
@@ -379,7 +391,7 @@ mod tests {
     fn feed_setup_is_retried_until_the_monitor_answers() {
         let awake = Arc::new(AtomicBool::new(false));
         let info = DeviceInfo { path: "test".into(), vid: 0x2109, pid: 0x8883 };
-        let mut m = Monitor::with_transport(Box::new(Sleepy(awake.clone())), BridgeKind::Via8883, info);
+        let mut m = Monitor::with_transport(Box::new(Sleepy { awake: awake.clone(), values: HashMap::new(), asked: 0 }), BridgeKind::Via8883, info);
         let t = &mut m.timing;
         for d in [&mut t.write_to_read, &mut t.after_transaction, &mut t.busy_retry, &mut t.vcp_settle, &mut t.e0_settle, &mut t.dashboard_gap] {
             *d = Duration::ZERO;
@@ -397,11 +409,12 @@ mod tests {
         assert!(feed_step(&mut f, &mut m, &send).is_none());
         assert_eq!(events.borrow().len(), 1);
 
-        // Once due, setup runs again and gets an answer this time.
+        // Once due, setup runs again and completes.
         awake.store(true, Ordering::SeqCst);
         f.retry_at = None;
         assert!(feed_step(&mut f, &mut m, &send).is_none());
-        assert!(matches!(events.borrow()[1], Event::Value { name: "dashboard", .. }));
+        assert!(f.ready);
+        assert!(matches!(events.borrow()[1..], [Event::Value { name: "dashboard", .. }, Event::Feed { on: true, .. }]));
     }
 
     #[test]
