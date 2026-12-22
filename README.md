@@ -20,10 +20,16 @@ The full reverse-engineered protocol, the live test log and the M27Q's supported
 
 ## Requirements
 
-- **Windows:** the bridge must use the libusb-win32 driver (`libusb0.sys`). Installing OSD
-  Sidekick sets this up. This tool talks to the driver directly (no DLL needed). `gigactl` and
-  the tray app can be used at the same time: they take turns through a shared lock. Sidekick
-  doesn't know that lock, so close it while using this tool, or each may get the other's replies.
+- **Windows 11** (checked on build 26300): nothing to install. Windows uses its own WinUSB driver for
+  the monitor's bridge.
+  Where OSD Sidekick has put its libusb-win32 driver on it, that works too, so Sidekick can stay
+  installed or go. `gigactl` and the tray app can be used at the same time: they take turns
+  through a shared lock. Sidekick doesn't know that lock, so close it while using this tool, or
+  each may get the other's replies.
+- **Older Windows versions** haven't been checked. If the tool says the bridge's driver is
+  `none`, put WinUSB on USB device `2109:8883` with
+  [Zadig](https://github.com/pbatard/libwdi/releases). Check the ID before you confirm: the
+  monitor's hub (`2109:2817`, `2109:0817`) must keep its own driver.
 - **Linux / macOS:** libusb-1.0 and permission to open the device (e.g. a udev rule for
   `2109:8883`). Untested.
 
@@ -115,7 +121,8 @@ off, since its figures would freeze, and the next start turns it back on.
 | CPU temperature (AMD Ryzen) | [PawnIO](https://github.com/namazso/PawnIO) driver, see below |
 | CPU fan | Not yet (it sits on the motherboard's Super I/O chip). Hidden on the overlay. |
 
-AMD and Intel GPUs and Intel CPU temperatures aren't read yet; their items are hidden too.
+AMD and Intel GPUs should work the same way but haven't been tried. Intel CPU temperatures aren't
+read yet. The overlay hides whatever this PC can't report.
 
 **CPU temperature needs PawnIO and admin rights.** Windows only exposes CPU temperature sensors
 through a kernel driver. This app uses [PawnIO](https://github.com/namazso/PawnIO), the
@@ -149,6 +156,7 @@ the Ryzen temperature register, the same one Linux's `k10temp` driver reads.
 |---|---|
 | `src/ddc.rs` | DDC/CI frame building and reply parsing |
 | `src/usb.rs` | Control transfers: libusb-win32 driver (Windows), rusb (others) |
+| `src/winusb.rs` | The same through WinUSB, the driver Windows comes with |
 | `src/monitor.rs` | `Monitor`: busy retries, timing, verified writes, capabilities |
 | `src/sync.rs` | The lock that keeps programs from mixing up each other's replies |
 | `src/features.rs` | Named settings with codes, value names and safety classes |

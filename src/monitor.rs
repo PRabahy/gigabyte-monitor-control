@@ -20,6 +20,11 @@ const USB_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long to wait for another program's exchange. One takes about a second at most.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Name of the lock for a device path. All versions must agree on it, or they don't take turns.
+fn lock_name(path: &str) -> String {
+    path.trim_start_matches(r"\\.\").trim_start_matches(r"\\?\").replace('\\', "")
+}
+
 /// Which bridge chip the monitor uses. Decides the read request and reply layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeKind {
@@ -106,7 +111,7 @@ impl Monitor {
     pub fn open(info: &DeviceInfo) -> Result<Self, Error> {
         let kind = BridgeKind::from_ids(info.vid, info.pid)
             .ok_or_else(|| Error::Usb(format!("{:04x}:{:04x} is not a known bridge", info.vid, info.pid)))?;
-        let lock = BusLock::new(info.path.trim_start_matches(r"\\.\"))?;
+        let lock = BusLock::new(&lock_name(&info.path))?;
         Ok(Self { usb: usb::open(info)?, kind, info: info.clone(), lock: Some(lock), timing: Timing::default() })
     }
 
@@ -133,9 +138,13 @@ impl Monitor {
         self.kind
     }
 
-    /// Take the lock for one exchange: a request with its reply, or a write with its settle time.
-    fn lock(&self) -> Result<Option<BusGuard>, Error> {
-        self.lock.as_ref().map(|l| l.acquire(LOCK_TIMEOUT)).transpose()
+    /// Have the monitor to ourselves for one exchange: a request with its reply, or a write with
+    /// its settle time.
+    fn exchange<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, Error>) -> Result<R, Error> {
+        let _guard: Option<BusGuard> = self.lock.as_ref().map(|l| l.acquire(LOCK_TIMEOUT)).transpose()?;
+        let r = f(self);
+        self.usb.release();
+        r
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
@@ -150,20 +159,16 @@ impl Monitor {
             if attempt > 0 {
                 sleep(self.timing.busy_retry);
             }
-            let _guard = self.lock()?;
-            self.send(frame)?;
-            sleep(self.timing.write_to_read);
-            let mut buf = vec![0u8; len];
-            let n = self.usb.control_in(
-                REQ_TYPE_IN,
-                self.kind.read_request(),
-                0,
-                READ_INDEX,
-                &mut buf,
-                USB_TIMEOUT,
-            )?;
-            buf.truncate(n);
-            sleep(self.timing.after_transaction);
+            let buf = self.exchange(|m| {
+                m.send(frame)?;
+                sleep(m.timing.write_to_read);
+                let mut buf = vec![0u8; len];
+                let request = m.kind.read_request();
+                let n = m.usb.control_in(REQ_TYPE_IN, request, 0, READ_INDEX, &mut buf, USB_TIMEOUT)?;
+                buf.truncate(n);
+                sleep(m.timing.after_transaction);
+                Ok(buf)
+            })?;
             if !ddc::is_null(&buf, prefix) {
                 return Ok(buf);
             }
@@ -215,18 +220,20 @@ impl Monitor {
 
     /// Set a standard MCCS VCP code. Not verified; call [`Monitor::get_vcp`] to check.
     pub fn set_vcp(&mut self, code: u8, value: u16) -> Result<(), Error> {
-        let _guard = self.lock()?;
-        self.send(&ddc::set_vcp(code, value))?;
-        sleep(self.timing.vcp_settle);
-        Ok(())
+        self.exchange(|m| {
+            m.send(&ddc::set_vcp(code, value))?;
+            sleep(m.timing.vcp_settle);
+            Ok(())
+        })
     }
 
     /// Set a Gigabyte `E0 <sub>` setting and wait for the display to settle. Not verified.
     pub fn set_e0(&mut self, sub: u8, value: u8) -> Result<(), Error> {
-        let _guard = self.lock()?;
-        self.send(&ddc::set_e0(sub, value))?;
-        sleep(self.timing.e0_settle);
-        Ok(())
+        self.exchange(|m| {
+            m.send(&ddc::set_e0(sub, value))?;
+            sleep(m.timing.e0_settle);
+            Ok(())
+        })
     }
 
     /// Set a standard VCP code and read it back.
@@ -258,10 +265,11 @@ impl Monitor {
     /// Push one Dashboard figure (`None` shows it as unavailable). Write-only: the monitor has no
     /// way to read it back.
     pub fn push_dashboard(&mut self, stat: crate::dashboard::Stat, value: Option<i32>) -> Result<(), Error> {
-        let _guard = self.lock()?;
-        self.send(&crate::dashboard::push_frame(stat, value))?;
-        sleep(self.timing.dashboard_gap);
-        Ok(())
+        self.exchange(|m| {
+            m.send(&crate::dashboard::push_frame(stat, value))?;
+            sleep(m.timing.dashboard_gap);
+            Ok(())
+        })
     }
 
     /// Model string (`E0 5E`), e.g. `M27Q` (Novatek build) or `M27Q_1` (Realtek build).
@@ -324,6 +332,7 @@ mod tests {
     struct Fake {
         replies: Arc<Mutex<VecDeque<Vec<u8>>>>,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        releases: Arc<Mutex<usize>>,
     }
 
     impl UsbControl for Fake {
@@ -334,10 +343,13 @@ mod tests {
         }
         fn control_in(&mut self, rt: u8, req: u8, _v: u16, idx: u16, buf: &mut [u8], _t: Duration) -> Result<usize, Error> {
             assert_eq!((rt, req, idx), (0xC0, 0xA2, 0x6F));
-            let r = self.replies.lock().unwrap().pop_front().expect("no canned reply left");
+            let r = self.replies.lock().unwrap().pop_front().ok_or(Error::NoDevice)?;
             let n = r.len().min(buf.len());
             buf[..n].copy_from_slice(&r[..n]);
             Ok(buf.len())
+        }
+        fn release(&mut self) {
+            *self.releases.lock().unwrap() += 1;
         }
     }
 
@@ -403,5 +415,21 @@ mod tests {
         let (mut m, _) = monitor(&[model.trim(), "6F 6E 88 02 00 FE 01 00 FF 00 08 BC"]);
         assert_eq!(m.model().unwrap(), "M27Q");
         assert_eq!(m.firmware().unwrap(), 8);
+    }
+
+    #[test]
+    fn lets_other_programs_in_after_every_exchange() {
+        let (mut m, fake) = monitor(&["6F 6E 88 02 00 FE 01 00 01 00 01 4B"]);
+        m.set_e0(0x22, 1).unwrap();
+        m.get_e0(0x22).unwrap();
+        assert_eq!(*fake.releases.lock().unwrap(), 2);
+        assert!(m.get_e0(0x22).is_err()); // unplugged
+        assert_eq!(*fake.releases.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn lock_names_stay_the_same() {
+        assert_eq!(lock_name(r"\\.\libusb0-0006"), "libusb0-0006");
+        assert_eq!(lock_name(r"\\?\usb#vid_2109&pid_8883#1#{a5}"), "usb#vid_2109&pid_8883#1#{a5}");
     }
 }

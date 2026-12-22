@@ -17,6 +17,8 @@ pub mod features;
 pub mod monitor;
 pub mod sync;
 pub mod usb;
+#[cfg(windows)]
+mod winusb;
 
 pub use monitor::{BridgeKind, Monitor, Timing};
 
@@ -25,10 +27,16 @@ pub enum Error {
     #[error("USB: {0}")]
     Usb(String),
     #[error(
-        "no supported monitor bridge found (looked for USB 2109:8883 / 2109:8886). On Windows the \
-         device must use the libusb-win32 driver, which Gigabyte's OSD Sidekick installs"
+        "no supported monitor found (looked for USB 2109:8883 / 2109:8886). Is the monitor's USB \
+         upstream cable plugged into this computer, and its KVM switched to it?"
     )]
     NoDevice,
+    /// Windows only: the bridge is there, but with a driver this crate can't talk to.
+    #[error(
+        "found the monitor's USB bridge, but its driver is \"{0}\". It needs WinUSB, which comes \
+         with Windows, or libusb-win32"
+    )]
+    WrongDriver(String),
     #[error("bad reply: {0}")]
     Parse(#[from] ddc::ParseError),
     /// Replies kept failing their checksum. Seen on an M27Q whose screen was in power-saving

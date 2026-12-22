@@ -1,8 +1,9 @@
 //! Minimal USB control-transfer access to the monitor's bridge device.
 //!
-//! * Windows: talks to the libusb-win32 kernel driver (`libusb0.sys`) directly via
-//!   `DeviceIoControl`, so it coexists with Gigabyte's OSD Sidekick, which uses the same driver.
-//!   See `docs/PROTOCOL.md` §10.
+//! * Windows: through whichever driver the bridge has. That is Windows' own WinUSB (see
+//!   `winusb.rs`), or libusb-win32 (`libusb0.sys`) where Gigabyte's OSD Sidekick installed it. The
+//!   latter is used directly via `DeviceIoControl`, so Sidekick keeps working. See
+//!   `docs/PROTOCOL.md` §10.
 //! * Other platforms: libusb-1.0 via `rusb`.
 
 use std::time::Duration;
@@ -17,7 +18,8 @@ pub const VIA_PID_8886: u16 = 0x8886;
 /// A USB device found during enumeration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
-    /// Backend-specific path (`\\.\libusb0-0006` on Windows, `bus:address` elsewhere).
+    /// Backend-specific path (`\\.\libusb0-0006` or `\\?\usb#vid_2109&...` on Windows,
+    /// `bus:address` elsewhere).
     pub path: String,
     pub vid: u16,
     pub pid: u16,
@@ -46,6 +48,10 @@ pub trait UsbControl {
         buf: &mut [u8],
         timeout: Duration,
     ) -> Result<usize, Error>;
+
+    /// Called after each exchange with the monitor, so a driver that serves one program at a time
+    /// can let others in. The next transfer opens the device again.
+    fn release(&mut self) {}
 }
 
 /// List devices with one of the given `(vid, pid)` pairs.
@@ -60,8 +66,9 @@ pub fn open(info: &DeviceInfo) -> Result<Box<dyn UsbControl>, Error> {
 
 #[cfg(windows)]
 mod backend {
-    //! libusb-win32 driver interface (`\\.\libusb0-NNNN` + DeviceIoControl).
+    //! Picks the driver, and the libusb-win32 one (`\\.\libusb0-NNNN` + DeviceIoControl).
     use super::*;
+    use crate::winusb::{self, WinUsbDevice};
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -74,6 +81,7 @@ mod backend {
     const IOCTL_GET_DESCRIPTOR: u32 = 0x0022_2024;
     const IOCTL_VENDOR_WRITE: u32 = 0x0022_2030;
     const IOCTL_VENDOR_READ: u32 = 0x0022_2034;
+    const LIBUSB0: &str = r"\\.\libusb0-";
     const MAX_DEVICES: u32 = 255;
     const HEADER_LEN: usize = 24;
 
@@ -91,7 +99,7 @@ mod backend {
     }
 
     fn device_path(n: u32) -> String {
-        format!(r"\\.\libusb0-{n:04}")
+        format!("{LIBUSB0}{n:04}")
     }
 
     fn open_path(path: &str) -> Option<Libusb0Device> {
@@ -195,6 +203,16 @@ mod backend {
     }
 
     pub fn enumerate(ids: &[(u16, u16)]) -> Result<Vec<DeviceInfo>, Error> {
+        let mut found = libusb0_devices(ids);
+        let (usable, others): (Vec<_>, Vec<_>) = winusb::find(ids).into_iter().partition(|d| d.usable());
+        found.extend(usable.into_iter().map(|d| d.info));
+        match others.into_iter().next() {
+            Some(other) if found.is_empty() => Err(Error::WrongDriver(other.service.unwrap_or("none".into()))),
+            _ => Ok(found),
+        }
+    }
+
+    fn libusb0_devices(ids: &[(u16, u16)]) -> Vec<DeviceInfo> {
         let mut found = Vec::new();
         for n in 1..=MAX_DEVICES {
             let path = device_path(n);
@@ -206,10 +224,13 @@ mod backend {
                 found.push(DeviceInfo { path, vid, pid });
             }
         }
-        Ok(found)
+        found
     }
 
     pub fn open(info: &DeviceInfo) -> Result<Box<dyn UsbControl>, Error> {
+        if !info.path.starts_with(LIBUSB0) {
+            return Ok(Box::new(WinUsbDevice::new(&info.path)));
+        }
         open_path(&info.path)
             .map(|d| Box::new(d) as Box<dyn UsbControl>)
             .ok_or_else(|| Error::Usb(format!("cannot open {}", info.path)))

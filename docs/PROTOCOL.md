@@ -321,8 +321,8 @@ blocks and the crosshair upload go well beyond them.
 
 1. **Talk USB directly. No vendor DLLs are needed.** Everything for the M27Q is two vendor control
    transfers on endpoint 0 of `2109:8883`. On Linux, use libusb with no kernel driver (a udev rule for
-   permissions). On Windows, keep the existing libusb-win32 binding (whether libusb-1.0 can drive it was not checked) or
-   rebind the billboard interface to WinUSB with Zadig.
+   permissions). On Windows 11 the billboard interface gets WinUSB by itself unless Sidekick's libusb-win32
+   package is installed (§11).
 2. **Try the video cable first.** A 3-byte `E0` set (`6E 51 84 03 E0 SS VV`) is wire-identical to a
    standard "Set VCP 0xE0 = SS·256 + VV". Standard `SetVCPFeature(0xE0, …)` on Windows, or
    `ddcutil setvcp E0 …` on Linux, may drive input/KVM/picture-mode over HDMI/DP DDC with no USB or
@@ -564,6 +564,27 @@ and keep Sidekick working. From disassembling `libusb0.dll!usb_control_msg`:
 
 So a vendor write is `DeviceIoControl(h, 0x222030, [timeout, 2, 0, 0xB2, 0, 0] ++ frame, …)` and the
 read is `DeviceIoControl(h, 0x222034, [timeout, 2, 0, 0xA2, 0, 0x6F], out, 12, …)`.
+
+---
+
+## 11. Windows: without Sidekick's driver (WinUSB)
+
+`winusb.inf`, part of Windows, matches the USB Billboard class
+(`USB\Class_11&SubClass_00&Prot_00`), so `2109:8883` gets WinUSB with nothing to install (seen on
+Windows 11 build 26300, `winusb.inf` 10.0.26100.10248; older versions not checked). Sidekick's
+package names the exact device ID, which outranks that match while it is installed.
+
+- **Finding it:** the INF sets no device interface GUID for billboards. The hub driver registers
+  `GUID_DEVINTERFACE_USB_DEVICE` (`{a5dcbf10-6530-11d2-901f-00c04fb951ed}`) for every USB device,
+  and opening that path reaches WinUSB: `CreateFile` (overlapped), then `WinUsb_Initialize`.
+- **Transfers:** `WinUsb_ControlTransfer` with the same setup packets as in §2.
+- **Sharing:** Microsoft documents WinUSB as not supporting concurrent applications. Open the
+  device for one exchange and close it again.
+
+Checked on an M27Q by switching its driver from `oem*.inf` (libusb-win32) to `winusb.inf` and back
+with `UpdateDriverForPlugAndPlayDevices`, no reboot either way: 13 settings read the same as
+before, a brightness write was confirmed, two simultaneous readers had 0 wrong values of 26, it
+answered after 12 s of idling, and the dashboard feed ran.
 
 ---
 

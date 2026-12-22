@@ -293,7 +293,7 @@ fn enqueue(queue: &mut VecDeque<Command>, c: Command) {
 
 /// Whether an error means the USB connection itself is gone (reopen next time).
 fn is_connection_error(e: &Error) -> bool {
-    matches!(e, Error::Usb(_) | Error::NoDevice)
+    matches!(e, Error::Usb(_) | Error::NoDevice | Error::WrongDriver(_))
 }
 
 fn read(m: &mut Monitor, f: &Feature) -> Result<Option<(u16, u16)>, Error> {
