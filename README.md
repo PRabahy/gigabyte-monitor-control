@@ -63,8 +63,8 @@ cargo run --release -p gigabyte-monitor-control-tray
 ```
 
 Click the tray icon for a flyout with brightness, contrast, picture mode, black equalizer, low
-blue light, overdrive, refresh-rate overlay, crosshair, input and the KVM, plus Windows' HDR and
-refresh-rate settings for the monitor. Values load in
+blue light, overdrive, refresh-rate overlay, crosshair, input and the KVM, plus Windows' HDR,
+refresh-rate and Night light settings. Values load in
 the background when the panel opens; changes are written and read back as you move the controls.
 Click elsewhere or press Esc to hide it; right-click the icon to quit. Switching input or the KVM
 asks for a second click. `--background` starts it with the panel closed. Only one copy runs at a
@@ -79,6 +79,14 @@ settings, so the panel greys those out; hover one to see why, and turn HDR off t
 those change the picture during HDR hasn't been checked.)
 `--hdr [on|off]` and `--refresh [hz]` do the same from a command line. The section only ever
 touches a display that Windows reports as a Gigabyte of the connected model.
+
+**Windows section: Night light.** On/off, strength and schedule (sunset to sunrise, or set hours),
+as in Settings → System → Display → Night light. It applies to all displays, not just the monitor.
+Windows has no public way to change it, so the app edits the same registry values the Settings page
+does (worked out on Windows 11 build 26300; the format is described in
+[`tray/src/nightlight.rs`](tray/src/nightlight.rs)). If it finds anything there it can't reproduce
+exactly, it leaves the values alone and hides these rows. From a command line:
+`--night-light [on|off|strength <0-100>|schedule off|sunset|<21:00-7:00>]`.
 
 **Start at logon, elevated, without a UAC prompt each time:**
 

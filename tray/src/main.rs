@@ -7,6 +7,8 @@ mod cputemp;
 mod display;
 mod icon;
 mod instance;
+mod nightlight;
+mod nightpanel;
 mod sensors;
 mod win;
 mod worker;
@@ -67,6 +69,22 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // `--night-light [on|off|strength <0-100>|schedule off|sunset|<21:00-7:00>]`
+    if let Some(i) = args.iter().position(|a| a == "--night-light") {
+        let rest: Vec<&str> = args[i + 1..].iter().map(String::as_str).collect();
+        if !rest.is_empty() {
+            match nightlight::parse_args(&rest) {
+                Some(changes) => {
+                    if let Err(e) = changes.into_iter().try_for_each(nightlight::set) {
+                        println!("error: {e}");
+                    }
+                }
+                None => println!("error: expected on, off, strength <0-100> or schedule off|sunset|<21:00-7:00>"),
+            }
+        }
+        println!("{:?}", nightlight::read());
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--print-sensors") {
         let mut s = sensors::Sensors::new();
         println!("available: {:?}", s.available());
@@ -102,7 +120,7 @@ fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gigabyte Monitor Control")
-            .with_inner_size([340.0, 640.0])
+            .with_inner_size([340.0, 780.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
@@ -193,6 +211,7 @@ struct App {
     win_hdr: Option<display::HdrState>,
     /// Windows' refresh rate for the monitor's display and the rates it offers.
     win_refresh: Option<display::Refresh>,
+    night: nightpanel::NightPanel,
     /// A Windows display change (HDR or refresh rate) is in progress.
     display_busy: bool,
     display_tx: Sender<Result<(), String>>,
@@ -288,6 +307,7 @@ impl App {
             model: None,
             win_hdr: display::hdr(None),
             win_refresh: display::refresh(None),
+            night: nightpanel::NightPanel::new(),
             display_busy: false,
             display_tx,
             display_rx,
@@ -382,6 +402,7 @@ impl App {
         if self.hdr_rereads.len() < before {
             let _ = self.cmd.send(Command::Read("hdr"));
         }
+        self.night.poll(now);
         while let Ok(e) = self.events.try_recv() {
             match e {
                 Event::Connected { model, firmware } => {
@@ -549,6 +570,7 @@ impl App {
     fn read_windows_display(&mut self) {
         self.win_hdr = display::hdr(self.model.as_deref());
         self.win_refresh = display::refresh(self.model.as_deref());
+        self.night.refresh();
     }
 
     /// Run a Windows display change off the UI thread (the display re-syncs for a moment).
@@ -762,7 +784,7 @@ impl eframe::App for App {
         }
         self.handle_events();
         self.expire_message(ctx);
-        if let Some(next) = self.hdr_rereads.iter().min() {
+        if let Some(next) = self.hdr_rereads.iter().chain(self.night.rereads()).min() {
             ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
         if !self.feed_autostart_checked {
@@ -838,10 +860,13 @@ impl eframe::App for App {
                     self.dashboard_rows(ui);
                     heading(ui, "Input");
                     self.input_row(ui);
-                    if self.win_hdr.is_some_and(|s| s.supported) || self.win_refresh.is_some() {
+                    if self.win_hdr.is_some_and(|s| s.supported) || self.win_refresh.is_some() || self.night.available() {
                         heading(ui, "Windows");
                         self.hdr_row(ui);
                         self.refresh_row(ui);
+                        if let Err(e) = self.night.rows(ui) {
+                            self.warn(e);
+                        }
                     }
                 });
                 let kvm_on = self.get("kvm-enabled").and_then(|s| s.value) == Some(1);

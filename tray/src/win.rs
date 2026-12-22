@@ -14,7 +14,7 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, HWND_TOPMOST, IsWindowVisible, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
-        SWP_NOACTIVATE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
+        SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow,
         SystemParametersInfoW,
     };
 
@@ -50,9 +50,11 @@ mod imp {
             GetWindowRect(h(w), &mut win);
             SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
             let margin = 12;
-            let x = work.right - (win.right - win.left) - margin;
-            let y = work.bottom - (win.bottom - win.top) - margin;
-            SetWindowPos(h(w), HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            let width = win.right - win.left;
+            // On a small screen, stay inside the work area; the panel scrolls.
+            let height = (win.bottom - win.top).min(work.bottom - work.top - 2 * margin);
+            let (x, y) = (work.right - width - margin, work.bottom - height - margin);
+            SetWindowPos(h(w), HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
         }
     }
 
