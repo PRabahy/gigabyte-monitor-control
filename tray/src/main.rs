@@ -75,7 +75,7 @@ fn main() -> eframe::Result {
         if !rest.is_empty() {
             match nightlight::parse_args(&rest) {
                 Some(changes) => {
-                    if let Err(e) = changes.into_iter().try_for_each(nightlight::set) {
+                    if let Err(e) = nightlight::set_all(&changes) {
                         println!("error: {e}");
                     }
                 }
@@ -347,6 +347,7 @@ impl App {
             win::hide(h);
         }
         self.hidden_at = Some(Instant::now());
+        self.night.release();
         self.was_focused = false;
         self.confirm = None;
     }
@@ -361,6 +362,7 @@ impl App {
             return; // already quitting
         }
         self.hide();
+        let _ = self.night.finish();
         instance::release();
         if self.feed {
             instance::remember_dashboard();
@@ -402,7 +404,9 @@ impl App {
         if self.hdr_rereads.len() < before {
             let _ = self.cmd.send(Command::Read("hdr"));
         }
-        self.night.poll(now);
+        if let Err(e) = self.night.poll(now) {
+            self.warn(e);
+        }
         while let Ok(e) = self.events.try_recv() {
             match e {
                 Event::Connected { model, firmware } => {
@@ -784,7 +788,7 @@ impl eframe::App for App {
         }
         self.handle_events();
         self.expire_message(ctx);
-        if let Some(next) = self.hdr_rereads.iter().chain(self.night.rereads()).min() {
+        if let Some(next) = self.hdr_rereads.iter().copied().chain(self.night.wake()).min() {
             ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
         if !self.feed_autostart_checked {

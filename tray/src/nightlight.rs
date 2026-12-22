@@ -9,8 +9,12 @@
 //! inner, state:    { 0: int32, present while on, 20: uint64 FILETIME of the change }
 //! inner, settings: { 0: bool schedule on, 10: bool, present and false for "Set hours",
 //!                    20: from {0: hour, 1: minute}, 30: until, 40: int16 color temperature in K,
-//!                    50: sunset, 60: sunrise }
+//!                    50: sunset, 60: sunrise, 70: bool, present and true during a preview }
 //! ```
+//!
+//! The Settings page's slider turns on the preview (70), writes the temperature about 20 times a
+//! second while it is dragged, and turns the preview off when it is released; [`Change::Preview`]
+//! is for doing the same. (While Night light is on, a new temperature shows without it too.)
 //!
 //! Worked out on Windows 11 build 26300. Fields this module doesn't know are kept, and a value is
 //! only replaced if it could be decoded and encoded back to exactly the same bytes; otherwise
@@ -49,6 +53,7 @@ pub struct NightLight {
 pub enum Change {
     On(bool),
     Strength(u8),
+    Preview(bool),
     Schedule(Schedule),
     Hours(Time, Time),
 }
@@ -317,6 +322,8 @@ fn apply(c: Change, state: &mut Document, settings: &mut Document, now: u64) {
             let kelvin = KELVIN.end() - (KELVIN.end() - KELVIN.start()) * p.min(100) as i64 / 100;
             s.set(40, INT16, varint((kelvin as u64) << 1)); // zigzag of a positive number
         }
+        Change::Preview(true) => s.set(70, BOOL, vec![1]),
+        Change::Preview(false) => s.remove(70),
         Change::Schedule(kind) => {
             match kind {
                 Schedule::Off => s.remove(0),
@@ -462,6 +469,27 @@ pub fn set(c: Change) -> Result<(), String> {
     store::save(name, &doc.encode().ok_or("Windows' Night light settings weren't recognized")?)
 }
 
+/// Let Windows see one step of a preview before the next.
+pub const PREVIEW_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long the last value is previewed before the preview ends.
+pub const PREVIEW_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Make changes from a command line, with a preview around a new strength.
+pub fn set_all(changes: &[Change]) -> Result<(), String> {
+    for &c in changes {
+        if let Change::Strength(_) = c {
+            set(Change::Preview(true))?;
+            std::thread::sleep(PREVIEW_STEP);
+            set(c)?;
+            std::thread::sleep(PREVIEW_HOLD);
+            set(Change::Preview(false))?;
+        } else {
+            set(c)?;
+        }
+    }
+    Ok(())
+}
+
 /// `21:30` as typed on a command line.
 fn parse_time(s: &str) -> Option<Time> {
     let (h, m) = s.split_once(':')?;
@@ -502,6 +530,11 @@ pub mod tests {
     pub fn use_samples() {
         store::save(STATE, &hex(ON)).unwrap();
         store::save(SETTINGS, &hex(SUNSET)).unwrap();
+    }
+
+    /// Whether the test store has the preview turned on.
+    pub fn previewing() -> bool {
+        load().unwrap().1.inner.get(70, BOOL) == Some(&[1])
     }
 
     const T0: u64 = 1_800_000_000;
@@ -550,8 +583,29 @@ pub mod tests {
         for schedule in [Schedule::Off, Schedule::Sun, Schedule::Hours] {
             assert_eq!(after(Change::Schedule(schedule)).0, NightLight { schedule, ..was });
         }
+        for on in [true, false] {
+            let (now, _, b) = after(Change::Preview(on));
+            assert_eq!((now, b.inner.get(70, BOOL).is_some()), (was, on));
+        }
         let hours = (t(0, 0), t(6, 45));
         assert_eq!(after(Change::Hours(hours.0, hours.1)).0, NightLight { hours, ..was });
+    }
+
+    #[test]
+    fn matches_what_the_settings_slider_writes() {
+        // Recorded while the Settings page's slider was dragged (times and dates changed).
+        let (mut a, mut b) = docs();
+        for c in [Change::Preview(true), Change::Strength(54)] {
+            apply(c, &mut a, &mut b, T0);
+        }
+        let inner = [&MAGIC[..], &b.inner.encode()].concat();
+        assert_eq!(
+            inner,
+            hex("43 42 01 00 02 01 CA 14 0E 15 00 CA 1E 0E 07 00 CF 28 EC 38 CA 32 0E 12 2E 1E 00 CA 3C 0E 06 00 C2 46 01 00")
+        );
+        apply(Change::Preview(false), &mut a, &mut b, T0);
+        apply(Change::Strength(53), &mut a, &mut b, T0);
+        assert_eq!(b.inner, docs().1.inner);
     }
 
     #[test]

@@ -4,13 +4,19 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::nightlight::{self, Change, NightLight, Schedule, Time};
+use crate::nightlight::{self, Change, NightLight, PREVIEW_HOLD, PREVIEW_STEP, Schedule, Time};
 
 pub struct NightPanel {
     /// `None`: not available.
     now: Option<NightLight>,
-    /// Strength being dragged, not passed on to Windows yet.
-    drag: Option<u8>,
+    /// Strength picked on the slider. Passed on to Windows by `poll`, as its own slider does it:
+    /// preview on, the values, preview off. `None` when all that is done.
+    wanted: Option<u8>,
+    /// The slider is held.
+    dragging: bool,
+    /// The preview is on, with this value passed on.
+    preview: Option<Option<u8>>,
+    /// When Windows was last told something.
     sent: Instant,
     /// Read the settings again at these times: Windows follows a new schedule a moment later.
     rereads: Vec<Instant>,
@@ -18,7 +24,7 @@ pub struct NightPanel {
 
 impl NightPanel {
     pub fn new() -> Self {
-        Self { now: nightlight::read(), drag: None, sent: Instant::now(), rereads: Vec::new() }
+        Self { now: nightlight::read(), wanted: None, dragging: false, preview: None, sent: Instant::now(), rereads: Vec::new() }
     }
 
     pub fn available(&self) -> bool {
@@ -29,17 +35,60 @@ impl NightPanel {
         self.now = nightlight::read();
     }
 
-    pub fn rereads(&self) -> &[Instant] {
-        &self.rereads
+    /// The next step towards showing `wanted`, and how long to wait for it.
+    fn step(&self) -> Option<(Change, Duration)> {
+        let v = self.wanted?;
+        match self.preview {
+            None => Some((Change::Preview(true), Duration::ZERO)),
+            Some(shown) if shown != Some(v) => Some((Change::Strength(v), PREVIEW_STEP)),
+            Some(_) if !self.dragging => Some((Change::Preview(false), PREVIEW_HOLD)),
+            Some(_) => None,
+        }
     }
 
-    /// Do the rereads that are due.
-    pub fn poll(&mut self, now: Instant) {
+    fn take(&mut self, c: Change) -> Result<(), String> {
+        match c {
+            Change::Preview(true) => self.preview = Some(None),
+            Change::Strength(v) => self.preview = Some(Some(v)),
+            _ => (self.preview, self.wanted) = (None, None),
+        }
+        let r = self.set(c);
+        if r.is_err() {
+            (self.preview, self.wanted) = (None, None); // don't keep trying
+        }
+        r
+    }
+
+    /// When `poll` has something to do next.
+    pub fn wake(&self) -> Option<Instant> {
+        self.rereads.iter().copied().chain(self.step().map(|(_, wait)| self.sent + wait)).min()
+    }
+
+    /// Do what is due. Also needed while the panel is hidden.
+    pub fn poll(&mut self, now: Instant) -> Result<(), String> {
         let before = self.rereads.len();
         self.rereads.retain(|t| *t > now);
         if self.rereads.len() < before {
             self.refresh();
         }
+        match self.step() {
+            Some((c, wait)) if now >= self.sent + wait => self.take(c),
+            _ => Ok(()),
+        }
+    }
+
+    /// The panel is going away, and the slider with it.
+    pub fn release(&mut self) {
+        self.dragging = false;
+    }
+
+    /// Do all that is left at once: the app is about to exit.
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.release();
+        while let Some((c, _)) = self.step() {
+            self.take(c)?;
+        }
+        Ok(())
     }
 
     fn set(&mut self, c: Change) -> Result<(), String> {
@@ -64,22 +113,15 @@ impl NightPanel {
         }
 
         ui.label("    Strength");
-        let mut v = self.drag.unwrap_or(night.strength);
+        let mut v = self.wanted.unwrap_or(night.strength);
         let r = ui.add(egui::Slider::new(&mut v, 0..=100));
         ui.end_row();
         if r.changed() {
-            self.drag = Some(v);
+            self.wanted = Some(v);
         }
-        // Windows dates changes in whole seconds: while dragging, pass on one a second.
-        if let Some(v) = self.drag
-            && (!r.dragged() || self.sent.elapsed() >= Duration::from_secs(1))
-        {
-            if !r.dragged() {
-                self.drag = None;
-            }
-            if v != night.strength {
-                self.set(Change::Strength(v))?;
-            }
+        self.dragging = r.dragged();
+        if let Some((_, wait)) = self.step() {
+            ui.ctx().request_repaint_after(wait);
         }
 
         ui.label("    Schedule");
@@ -186,6 +228,8 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>) {
+            let due = self.panel.wake().unwrap_or(self.panel.sent);
+            self.panel.poll(due).unwrap(); // as if time had passed
             self.time += 0.1;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340.0, 780.0))),
@@ -254,23 +298,51 @@ mod tests {
     }
 
     #[test]
-    fn strength_is_stored_when_the_slider_is_released() {
+    fn strength_is_previewed_while_dragging() {
         let mut s = Screen::new();
         let was = s.stored();
         let y = s.find("Strength").center().y;
         let (left, right) = (s.find("Sunset to sunrise").left(), s.find("53").left());
         let at = |f: f32| pos2(left + (right - left) * f, y);
         s.button(at(0.5), true);
-        for f in [0.4, 0.3, 0.2] {
+        for f in [0.4, 0.3, 0.2, 0.2, 0.2] {
             s.frame(vec![Event::PointerMoved(at(f))]);
         }
-        assert_eq!(s.stored(), was, "not on every step");
+        assert!(nightlight::tests::previewing(), "until released");
+        assert!((5..35).contains(&s.stored().strength), "{:?}", s.stored());
         s.button(at(0.2), false);
         s.settle();
+        assert!(!nightlight::tests::previewing());
         let now = s.stored();
         assert!((5..35).contains(&now.strength), "{now:?}");
         assert_eq!(now, NightLight { strength: now.strength, ..was });
         s.find(&now.strength.to_string());
+    }
+
+    #[test]
+    fn a_preview_ends_when_the_panel_closes_or_the_app_quits() {
+        for quit in [false, true] {
+            nightlight::tests::use_samples();
+            let mut p = NightPanel::new();
+            (p.wanted, p.dragging) = (Some(20), true);
+            while let Some((_, wait)) = p.step() {
+                p.poll(p.sent + wait).unwrap();
+            }
+            assert!(nightlight::tests::previewing());
+            assert!(p.wake().is_none_or(|t| t > p.sent + PREVIEW_HOLD), "nothing to do while it is held still");
+            p.wanted = Some(30);
+            if quit {
+                p.finish().unwrap();
+            } else {
+                p.release();
+                for _ in 0..2 {
+                    p.poll(p.sent + PREVIEW_HOLD).unwrap();
+                }
+            }
+            assert!(!nightlight::tests::previewing());
+            assert_eq!(nightlight::read().unwrap().strength, 30);
+            assert!(p.step().is_none());
+        }
     }
 
     #[test]
