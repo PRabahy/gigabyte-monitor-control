@@ -87,7 +87,7 @@ mod imp {
     use windows_sys::Win32::Foundation::LUID;
     use windows_sys::Win32::System::Performance::{
         PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
-        PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
+        PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -104,6 +104,12 @@ mod imp {
 
     // Only used from the monitor worker thread.
     unsafe impl Send for Pdh {}
+
+    impl Drop for Pdh {
+        fn drop(&mut self) {
+            unsafe { PdhCloseQuery(self.query) }; // and its counters
+        }
+    }
 
     impl Pdh {
         pub fn new() -> Option<Self> {

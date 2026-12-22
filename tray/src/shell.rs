@@ -16,8 +16,10 @@ use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 use crate::App;
 use crate::raster::{Canvas, Raster};
 
-/// Shortest time between two frames, for animations.
+/// Shortest time between two frames.
 const FRAME: Duration = Duration::from_millis(16);
+/// The same for animations (the busy spinner), which don't need to be that smooth.
+const ANIMATION_FRAME: Duration = Duration::from_millis(33);
 
 pub enum Wake {
     Logic,
@@ -132,6 +134,7 @@ impl Running {
         }
         if !self.app.visible() {
             self.draw_at = None;
+            self.free_picture();
         } else if due(self.draw_at) {
             self.draw();
         }
@@ -165,9 +168,14 @@ impl Running {
         }
         // egui's own timing: animations, tooltips, ...
         let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
-        self.draw_at = self.drawn.checked_add(delay.max(FRAME));
+        self.draw_at = self.drawn.checked_add(delay.max(ANIMATION_FRAME));
         // A click may have given `logic` something to do. Keep a wake-up that came in meanwhile.
         self.logic_at = self.logic_at.into_iter().chain(self.app.next_logic()).min();
+    }
+
+    /// Give back the picture's memory while nobody can see it. `present` makes a new one.
+    fn free_picture(&mut self) {
+        let _ = self.surface.resize(NonZeroU32::MIN, NonZeroU32::MIN);
     }
 
     fn present(&mut self, scale: f32, primitives: &[egui::ClippedPrimitive]) -> Result<(), softbuffer::SoftBufferError> {

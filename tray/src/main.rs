@@ -119,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !instance::claim(!background) {
         return Ok(());
     }
-    shell::run("Gigabyte Monitor Control", [340.0, 780.0], background)
+    shell::run("Gigabyte Monitor Control", PANEL_SIZE, background)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -209,7 +209,10 @@ struct App {
 
 const AUTOSTART_RETRY: Duration = Duration::from_secs(15);
 
-const LOCKED_HINT: &str = "Locked because HDR is enabled (see HDR under Windows below)";
+/// In points.
+const PANEL_SIZE: [f32; 2] = [340.0, 780.0];
+
+const LOCKED_HINT: &str = "Locked because HDR is enabled (see HDR below)";
 
 impl App {
     fn new(
@@ -837,5 +840,24 @@ impl App {
                 self.confirm_box(ui);
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hover text doesn't wrap: a long one would be cut off at the panel's edge.
+    #[test]
+    fn the_locked_hint_fits_the_panel() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let text = ui.painter().layout_no_wrap(LOCKED_HINT.into(), font, egui::Color32::BLACK);
+            let frame = egui::Frame::popup(ui.style()).total_margin().sum().x;
+            let width = text.size().x + frame;
+            assert!(width <= PANEL_SIZE[0], "{width} points wide");
+        });
+        out.textures_delta.clear();
     }
 }

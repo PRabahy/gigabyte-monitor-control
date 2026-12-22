@@ -26,3 +26,14 @@ rusb = "0.9.4"
 [workspace]
 members = ["tray"]
 
+# Small programs, except for the parts that draw the panel.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[profile.release.package.gigabyte-monitor-control-tray]
+opt-level = 3
+
+[profile.release.package.epaint]
+opt-level = 3
