@@ -1,5 +1,5 @@
-//! Window placement for the flyout. Done with Win32 directly so it also works while eframe
-//! considers the window hidden.
+//! Window placement for the flyout. Done with Win32 directly so it also works while the
+//! window is hidden.
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hwnd(isize);

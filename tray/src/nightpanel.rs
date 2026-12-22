@@ -2,8 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-
 use crate::nightlight::{self, Change, NightLight, PREVIEW_HOLD, PREVIEW_STEP, Schedule, Time};
 
 pub struct NightPanel {

@@ -9,7 +9,9 @@ mod icon;
 mod instance;
 mod nightlight;
 mod nightpanel;
+mod raster;
 mod sensors;
+mod shell;
 mod win;
 mod worker;
 
@@ -17,11 +19,11 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 use gigabyte_monitor_control::features;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use gigabyte_monitor_control::dashboard::Stat;
+use shell::Waker;
 use worker::{Command, Event};
 
 /// Settings shown in the panel, in the order they are read when it opens.
@@ -44,7 +46,7 @@ const SHOWN: &[&str] = &[
 
 const INPUTS: &[(u16, &str)] = &[(0, "HDMI 1"), (1, "HDMI 2"), (2, "DP")];
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `--hdr [on|off]` and `--refresh [hz]`: Windows' display settings for the monitor, without
     // the UI (finds it as the only Gigabyte display).
     let args: Vec<String> = std::env::args().collect();
@@ -117,26 +119,7 @@ fn main() -> eframe::Result {
     if !instance::claim(!background) {
         return Ok(());
     }
-    let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Gigabyte Monitor Control")
-            .with_inner_size([340.0, 780.0])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_window_level(egui::WindowLevel::AlwaysOnTop)
-            .with_taskbar(false),
-        ..Default::default()
-    };
-    if background {
-        // eframe always shows the window after its first frame; do that off-screen, and
-        // `logic` hides it right after. Opening it from the tray moves it into place.
-        options.viewport = options.viewport.with_position([-32000.0, -32000.0]);
-    }
-    eframe::run_native(
-        "gigabyte-monitor-control",
-        options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, background)?))),
-    )
+    shell::run("Gigabyte Monitor Control", [340.0, 780.0], background)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -187,6 +170,7 @@ struct App {
     cmd: Sender<Command>,
     events: Receiver<Event>,
     hwnd: Option<win::Hwnd>,
+    waker: Waker,
 
     settings: HashMap<&'static str, Setting>,
     monitor: Option<String>,
@@ -194,7 +178,6 @@ struct App {
     message: Option<Message>,
     confirm: Option<Confirm>,
 
-    placed: bool,
     was_focused: bool,
     hidden_at: Option<Instant>,
 
@@ -219,9 +202,6 @@ struct App {
     /// Ask the monitor for its HDR state again at these times (it follows Windows' switch with a
     /// delay).
     hdr_rereads: Vec<Instant>,
-    /// Started with `--background` (at logon): keep the panel closed until asked.
-    background: bool,
-    background_hidden: bool,
     /// Until the monitor has told us whether its dashboard is on, ask again at this time (it
     /// may be asleep or on the other KVM input when the app starts).
     autostart_retry: Instant,
@@ -229,15 +209,13 @@ struct App {
 
 const AUTOSTART_RETRY: Duration = Duration::from_secs(15);
 
-const LOCKED_HINT: &str = "Locked because HDR is enabled (see Windows → HDR)";
+const LOCKED_HINT: &str = "Locked because HDR is enabled (see HDR under Windows below)";
 
 impl App {
     fn new(
-        cc: &eframe::CreationContext<'_>,
-        background: bool,
+        window: &impl raw_window_handle::HasWindowHandle,
+        waker: Waker,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let ctx = cc.egui_ctx.clone();
-
         let menu = Menu::new();
         let open = MenuItem::new("Open", true, None);
         let quit = MenuItem::new("Quit", true, None);
@@ -249,33 +227,33 @@ impl App {
             .with_menu_on_left_click(false)
             .build()?;
 
-        // Tray and menu events arrive on the UI thread's message loop; forward them and wake
-        // `logic`, which eframe calls even while the window is hidden.
+        // Tray and menu events arrive on the UI thread's message loop; forward them to `logic`,
+        // which also runs while the window is hidden.
         let (tray_tx, tray_rx) = mpsc::channel();
-        let c = ctx.clone();
+        let w = waker.clone();
         TrayIconEvent::set_event_handler(Some(move |e| {
             let _ = tray_tx.send(e);
-            c.request_repaint();
+            w.wake();
         }));
         let (menu_tx, menu_rx) = mpsc::channel();
-        let c = ctx.clone();
+        let w = waker.clone();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| {
             let _ = menu_tx.send(e);
-            c.request_repaint();
+            w.wake();
         })));
 
-        let c = ctx.clone();
-        let (cmd, events) = worker::spawn(move || c.request_repaint());
+        let w = waker.clone();
+        let (cmd, events) = worker::spawn(move || w.wake());
 
         let (open_tx, open_rx) = mpsc::channel();
-        let c = ctx.clone();
+        let w = waker.clone();
         instance::on_open_request(move || {
             let _ = open_tx.send(());
-            c.request_repaint();
+            w.wake();
         });
         let resume_dashboard = instance::take_dashboard();
 
-        let hwnd = win::from_handle(cc);
+        let hwnd = win::from_handle(window);
         if let Some(h) = hwnd {
             win::round_corners(h);
         }
@@ -291,12 +269,12 @@ impl App {
             cmd,
             events,
             hwnd,
+            waker,
             settings: HashMap::new(),
             monitor: None,
             busy: true,
             message: None,
             confirm: None,
-            placed: false,
             was_focused: false,
             hidden_at: None,
             feed: resume_dashboard,
@@ -312,8 +290,6 @@ impl App {
             display_tx,
             display_rx,
             hdr_rereads: Vec::new(),
-            background,
-            background_hidden: false,
             autostart_retry: Instant::now() + AUTOSTART_RETRY,
         };
         if resume_dashboard {
@@ -332,6 +308,10 @@ impl App {
     fn set(&mut self, name: &'static str, value: u16) {
         self.settings.entry(name).or_default().desired = Some(value);
         let _ = self.cmd.send(Command::Set(name, value));
+    }
+
+    fn visible(&self) -> bool {
+        self.hwnd.is_none_or(win::is_visible)
     }
 
     fn show(&mut self) {
@@ -375,10 +355,9 @@ impl App {
     }
 
     fn toggle(&mut self) {
-        let visible = self.hwnd.is_none_or(win::is_visible);
         // A click on the tray icon first takes focus away, which already hid the panel.
         let just_hidden = self.hidden_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
-        if visible {
+        if self.visible() {
             self.hide();
         } else if !just_hidden {
             self.show();
@@ -484,16 +463,25 @@ impl App {
         }
     }
 
-    /// Drop a warning whose time is up, and come back for one that is still showing.
-    fn expire_message(&mut self, ctx: &egui::Context) {
-        if let Some(until) = self.message.as_ref().and_then(|m| m.until) {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                self.message = None;
-            } else {
-                ctx.request_repaint_after(left);
-            }
+    /// Everything but drawing. Called when woken, and when [`App::next_logic`] says so.
+    fn logic(&mut self) {
+        self.handle_events();
+        let now = Instant::now();
+        if self.message.as_ref().and_then(|m| m.until).is_some_and(|t| t <= now) {
+            self.message = None;
         }
+        if !self.feed_autostart_checked && now >= self.autostart_retry {
+            let _ = self.cmd.send(Command::Read("dashboard"));
+            self.autostart_retry = now + AUTOSTART_RETRY;
+        }
+    }
+
+    /// When something is due that nothing else will wake `logic` for.
+    fn next_logic(&self) -> Option<Instant> {
+        let message = self.message.as_ref().and_then(|m| m.until);
+        let autostart = (!self.feed_autostart_checked).then_some(self.autostart_retry);
+        let night = self.night.wake();
+        self.hdr_rereads.iter().copied().chain(message).chain(autostart).chain(night).min()
     }
 
     // ---- widgets -------------------------------------------------------------------------
@@ -578,12 +566,12 @@ impl App {
     }
 
     /// Run a Windows display change off the UI thread (the display re-syncs for a moment).
-    fn change_display(&mut self, ctx: &egui::Context, f: impl FnOnce(Option<&str>) -> Result<(), String> + Send + 'static) {
+    fn change_display(&mut self, f: impl FnOnce(Option<&str>) -> Result<(), String> + Send + 'static) {
         self.display_busy = true;
-        let (tx, model, ctx) = (self.display_tx.clone(), self.model.clone(), ctx.clone());
+        let (tx, model, waker) = (self.display_tx.clone(), self.model.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let _ = tx.send(f(model.as_deref()));
-            ctx.request_repaint();
+            waker.wake();
         });
     }
 
@@ -598,7 +586,7 @@ impl App {
                             contrast, black equalizer and low blue light.");
         ui.end_row();
         if r.changed() {
-            self.change_display(ui.ctx(), move |m| display::set_hdr(m, on));
+            self.change_display(move |m| display::set_hdr(m, on));
         }
     }
 
@@ -619,7 +607,7 @@ impl App {
         });
         ui.end_row();
         if v != rr.current {
-            self.change_display(ui.ctx(), move |m| display::set_refresh(m, v));
+            self.change_display(move |m| display::set_refresh(m, v));
         }
     }
 
@@ -772,46 +760,10 @@ fn pretty(s: &str) -> String {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // `--background`: eframe shows the window once it has painted (after a frame or two);
-        // hide it the moment it becomes visible.
-        if self.background && !self.background_hidden {
-            match self.hwnd {
-                Some(h) if win::is_visible(h) => {
-                    win::hide(h);
-                    self.background_hidden = true;
-                }
-                Some(_) => ctx.request_repaint(),
-                None => self.background_hidden = true,
-            }
-        }
-        self.handle_events();
-        self.expire_message(ctx);
-        if let Some(next) = self.hdr_rereads.iter().copied().chain(self.night.wake()).min() {
-            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
-        }
-        if !self.feed_autostart_checked {
-            let now = Instant::now();
-            if now >= self.autostart_retry {
-                let _ = self.cmd.send(Command::Read("dashboard"));
-                self.autostart_retry = now + AUTOSTART_RETRY;
-            }
-            ctx.request_repaint_after(self.autostart_retry.saturating_duration_since(now));
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl App {
+    fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if !self.placed {
-            if let Some(h) = self.hwnd
-                && !self.background
-            {
-                win::show(h);
-            }
-            self.placed = true;
-        }
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        let focused = ctx.input(|i| i.focused);
         if (self.was_focused && !focused) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.hide();
             return;

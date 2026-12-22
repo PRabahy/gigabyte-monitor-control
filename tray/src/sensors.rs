@@ -1,8 +1,8 @@
 //! PC stats for the monitor's Dashboard.
 //!
 //! * CPU usage and clock: Windows performance counters (the figures Task Manager shows).
-//! * GPU temperature, clock, fan and usage: NVIDIA's NVML (`nvml.dll`, installed with the
-//!   driver), loaded at runtime so the app still starts without an NVIDIA card.
+//! * GPU temperature, clock, fan and usage: the Windows graphics kernel, which is also where Task
+//!   Manager gets them. (NVIDIA's own library, NVML, takes some 20 MB of memory.)
 //! * CPU temperature: AMD Ryzen through the PawnIO driver, when installed and the app runs as
 //!   administrator (see `cputemp`).
 //! * CPU fan: not read yet (it sits on the motherboard's Super I/O chip).
@@ -14,7 +14,7 @@ pub struct Sensors {
     #[cfg(windows)]
     pdh: Option<imp::Pdh>,
     #[cfg(windows)]
-    nvml: Option<imp::Nvml>,
+    gpu: Option<imp::Gpu>,
     #[cfg(windows)]
     cpu_temp: Option<crate::cputemp::CpuTemp>,
     /// Why CPU temperature is unavailable, for the UI.
@@ -29,7 +29,7 @@ impl Sensors {
                 Ok(t) => (Some(t), None),
                 Err(why) => (None, Some(why)),
             };
-            Self { pdh: imp::Pdh::new(), nvml: imp::Nvml::new(), cpu_temp, cpu_temp_note }
+            Self { pdh: imp::Pdh::new(), gpu: imp::Gpu::new(), cpu_temp, cpu_temp_note }
         }
         #[cfg(not(windows))]
         {
@@ -48,7 +48,7 @@ impl Sensors {
             if self.cpu_temp.is_some() {
                 v.push(Stat::CpuTemp);
             }
-            if self.nvml.is_some() {
+            if self.gpu.is_some() {
                 v.extend([Stat::GpuTemp, Stat::GpuClock, Stat::GpuFan, Stat::GpuUsage]);
             }
         }
@@ -68,11 +68,12 @@ impl Sensors {
             if let Some(t) = self.cpu_temp.as_ref() {
                 out.push((Stat::CpuTemp, t.read().map(|c| c.round() as i32)));
             }
-            if let Some(n) = self.nvml.as_ref() {
-                out.push((Stat::GpuTemp, n.temperature()));
-                out.push((Stat::GpuClock, n.clock()));
-                out.push((Stat::GpuFan, n.fan_rpm()));
-                out.push((Stat::GpuUsage, n.usage()));
+            if let Some(g) = self.gpu.as_mut() {
+                let r = g.sample();
+                out.push((Stat::GpuTemp, r.temperature));
+                out.push((Stat::GpuClock, r.clock));
+                out.push((Stat::GpuFan, r.fan_rpm));
+                out.push((Stat::GpuUsage, r.usage));
             }
         }
         out
@@ -81,8 +82,9 @@ impl Sensors {
 
 #[cfg(windows)]
 mod imp {
-    use std::ffi::c_void;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use std::time::Instant;
+    use windows_sys::Wdk::Graphics::Direct3D::*;
+    use windows_sys::Win32::Foundation::LUID;
     use windows_sys::Win32::System::Performance::{
         PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
         PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
@@ -149,101 +151,140 @@ mod imp {
         }
     }
 
-    type Device = *mut c_void;
-    const NVML_SUCCESS: i32 = 0;
-
-    #[repr(C)]
-    struct FanSpeedInfo {
-        version: u32,
-        fan: u32,
-        speed: u32,
+    #[derive(Default)]
+    pub struct GpuReadings {
+        /// °C
+        pub temperature: Option<i32>,
+        /// MHz
+        pub clock: Option<i32>,
+        pub fan_rpm: Option<i32>,
+        /// %
+        pub usage: Option<i32>,
     }
 
-    #[repr(C)]
-    struct Utilization {
-        gpu: u32,
-        memory: u32,
+    /// The graphics card with the most memory of its own, among those that report a temperature.
+    pub struct Gpu {
+        adapter: Adapter,
+        /// When each engine's running time was last read, and what it was (in 100 ns).
+        busy: Option<(Instant, Vec<i64>)>,
     }
 
-    /// The first NVIDIA GPU, through NVML.
-    pub struct Nvml {
-        device: Device,
-        get_temperature: unsafe extern "system" fn(Device, u32, *mut u32) -> i32,
-        get_clock: unsafe extern "system" fn(Device, u32, *mut u32) -> i32,
-        get_utilization: unsafe extern "system" fn(Device, *mut Utilization) -> i32,
-        get_fan_rpm: Option<unsafe extern "system" fn(Device, *mut FanSpeedInfo) -> i32>,
+    struct Adapter {
+        handle: u32,
+        luid: LUID,
     }
 
-    unsafe impl Send for Nvml {}
+    impl Drop for Adapter {
+        fn drop(&mut self) {
+            unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: self.handle }) };
+        }
+    }
 
-    impl Nvml {
-        pub fn new() -> Option<Self> {
+    impl Adapter {
+        fn all() -> Vec<Self> {
+            let mut infos = [D3DKMT_ADAPTERINFO::default(); 32];
+            let mut e = D3DKMT_ENUMADAPTERS2 { NumAdapters: infos.len() as u32, pAdapters: infos.as_mut_ptr() };
+            if unsafe { D3DKMTEnumAdapters2(&mut e) } != 0 {
+                return Vec::new();
+            }
+            let found = infos.iter().take(e.NumAdapters as usize);
+            found.map(|a| Self { handle: a.hAdapter, luid: a.AdapterLuid }).collect()
+        }
+
+        /// # Safety
+        /// `T` must be the plain structure that belongs to `kind`.
+        unsafe fn query<T>(&self, kind: KMTQUERYADAPTERINFOTYPE) -> Option<T> {
             unsafe {
-                // Only from System32, where the NVIDIA driver installs it: never from PATH, since
-                // the app may run as administrator.
-                let lib = LoadLibraryExW(
-                    wide("nvml.dll").as_ptr(),
-                    std::ptr::null_mut(),
-                    LOAD_LIBRARY_SEARCH_SYSTEM32,
-                );
-                if lib.is_null() {
-                    return None;
-                }
-                macro_rules! sym {
-                    ($name:literal) => {
-                        GetProcAddress(lib, concat!($name, "\0").as_ptr()).map(|f| std::mem::transmute(f))
-                    };
-                }
-                let init: unsafe extern "system" fn() -> i32 = sym!("nvmlInit_v2")?;
-                let by_index: unsafe extern "system" fn(u32, *mut Device) -> i32 =
-                    sym!("nvmlDeviceGetHandleByIndex_v2")?;
-                if init() != NVML_SUCCESS {
-                    return None;
-                }
-                let mut device = std::ptr::null_mut();
-                if by_index(0, &mut device) != NVML_SUCCESS {
-                    return None;
-                }
-                Some(Self {
-                    device,
-                    get_temperature: sym!("nvmlDeviceGetTemperature")?,
-                    get_clock: sym!("nvmlDeviceGetClockInfo")?,
-                    get_utilization: sym!("nvmlDeviceGetUtilizationRates")?,
-                    get_fan_rpm: sym!("nvmlDeviceGetFanSpeedRPM"),
-                })
+                let mut out: T = std::mem::zeroed();
+                let mut q = D3DKMT_QUERYADAPTERINFO {
+                    hAdapter: self.handle,
+                    Type: kind,
+                    pPrivateDriverData: (&raw mut out).cast(),
+                    PrivateDriverDataSize: size_of::<T>() as u32,
+                };
+                (D3DKMTQueryAdapterInfo(&mut q) == 0).then_some(out)
             }
         }
 
-        fn read(&self, f: unsafe extern "system" fn(Device, u32, *mut u32) -> i32, arg: u32) -> Option<i32> {
-            let mut v = 0u32;
-            (unsafe { f(self.device, arg, &mut v) } == NVML_SUCCESS).then_some(v as i32)
+        /// Temperature (in tenths of a degree) and fan. 0 degrees: the driver doesn't say.
+        fn state(&self) -> Option<D3DKMT_ADAPTER_PERFDATA> {
+            unsafe { self.query::<D3DKMT_ADAPTER_PERFDATA>(KMTQAITYPE_ADAPTERPERFDATA) }.filter(|s| s.Temperature > 0)
         }
 
-        /// °C (NVML_TEMPERATURE_GPU).
-        pub fn temperature(&self) -> Option<i32> {
-            self.read(self.get_temperature, 0)
+        /// Clock of the first engine, the 3D one, in Hz.
+        fn clock(&self) -> Option<u64> {
+            unsafe { self.query::<D3DKMT_NODE_PERFDATA>(KMTQAITYPE_NODEPERFDATA) }.map(|n| n.Frequency)
         }
 
-        /// Graphics clock, MHz (NVML_CLOCK_GRAPHICS).
-        pub fn clock(&self) -> Option<i32> {
-            self.read(self.get_clock, 0)
+        fn own_memory(&self) -> u64 {
+            unsafe { self.query::<D3DKMT_SEGMENTSIZEINFO>(KMTQAITYPE_GETSEGMENTSIZE) }
+                .map_or(0, |s| s.DedicatedVideoMemorySize)
         }
 
-        pub fn usage(&self) -> Option<i32> {
-            let mut u = Utilization { gpu: 0, memory: 0 };
-            (unsafe { (self.get_utilization)(self.device, &mut u) } == NVML_SUCCESS).then_some(u.gpu as i32)
-        }
-
-        /// First fan's speed in RPM (needs a recent driver).
-        pub fn fan_rpm(&self) -> Option<i32> {
-            let f = self.get_fan_rpm?;
-            let mut info = FanSpeedInfo {
-                // NVML_STRUCT_VERSION(FanSpeedInfo, 1)
-                version: size_of::<FanSpeedInfo>() as u32 | (1 << 24),
-                fan: 0,
-                speed: 0,
+        /// How long each engine (3D, copy, video, ...) has been busy so far, in 100 ns.
+        fn busy(&self) -> Option<Vec<i64>> {
+            let query = |kind, node| unsafe {
+                let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: self.luid, ..Default::default() };
+                q.Anonymous.QueryNode.NodeId = node;
+                (D3DKMTQueryStatistics(&q) == 0).then_some(q.QueryResult)
             };
-            (unsafe { f(self.device, &mut info) } == NVML_SUCCESS).then_some(info.speed as i32)
+            let engines = unsafe { query(D3DKMT_QUERYSTATISTICS_ADAPTER, 0)?.AdapterInformation.NodeCount };
+            (0..engines)
+                .map(|n| Some(unsafe { query(D3DKMT_QUERYSTATISTICS_NODE, n)?.NodeInformation.GlobalInformation.RunningTime }))
+                .collect()
+        }
+    }
+
+    impl Gpu {
+        pub fn new() -> Option<Self> {
+            let adapter = Adapter::all().into_iter().filter(|a| a.state().is_some()).max_by_key(Adapter::own_memory)?;
+            let busy = adapter.busy().map(|b| (Instant::now(), b));
+            Some(Self { adapter, busy })
+        }
+
+        pub fn sample(&mut self) -> GpuReadings {
+            let Some(state) = self.adapter.state() else {
+                // The driver was updated or restarted: find the card again for the next reading.
+                if let Some(g) = Self::new() {
+                    *self = g;
+                }
+                return GpuReadings::default();
+            };
+            let now = self.adapter.busy().map(|b| (Instant::now(), b));
+            let usage = match (&self.busy, &now) {
+                (Some((t0, before)), Some((t1, after))) => usage(before, after, t1.duration_since(*t0).as_nanos() / 100),
+                _ => None,
+            };
+            self.busy = now;
+            GpuReadings {
+                temperature: Some((state.Temperature as i32 + 5) / 10),
+                clock: self.adapter.clock().map(|hz| (hz / 1_000_000) as i32),
+                fan_rpm: Some(state.FanRPM as i32),
+                usage,
+            }
+        }
+    }
+
+    /// Usage in %, as Task Manager shows it: that of the busiest engine.
+    fn usage(before: &[i64], after: &[i64], elapsed: u128) -> Option<i32> {
+        if elapsed == 0 || before.len() != after.len() {
+            return None;
+        }
+        let most = before.iter().zip(after).map(|(b, a)| a - b).max()?;
+        Some((most as f64 / elapsed as f64 * 100.0).round().clamp(0.0, 100.0) as i32)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::usage;
+
+        #[test]
+        fn usage_is_that_of_the_busiest_engine() {
+            assert_eq!(usage(&[100, 50, 0], &[350, 60, 0], 1000), Some(25));
+            assert_eq!(usage(&[0], &[1100], 1000), Some(100)); // timing jitter
+            assert_eq!(usage(&[500], &[0], 1000), Some(0)); // counters restarted
+            assert_eq!(usage(&[1, 2], &[1], 1000), None);
+            assert_eq!(usage(&[1], &[2], 0), None);
         }
     }
 }

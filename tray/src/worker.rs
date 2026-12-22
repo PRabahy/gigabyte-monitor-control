@@ -1,7 +1,7 @@
 //! Background thread that owns the monitor connection.
 //!
 //! Every monitor operation takes 0.25–1.5 s, so the UI never talks to the monitor directly. It
-//! sends [`Command`]s; the worker answers with [`Event`]s and wakes the UI with `request_repaint`.
+//! sends [`Command`]s; the worker answers with [`Event`]s and wakes the main loop.
 //! Repeated sets of the same setting that pile up while the worker is busy (a slider being dragged)
 //! collapse into one write of the latest value.
 

@@ -111,7 +111,7 @@ off, since its figures would freeze, and the next start turns it back on.
 | Stat | Source |
 |---|---|
 | CPU usage, CPU clock | Windows performance counters (same as Task Manager) |
-| GPU temperature, clock, fan, usage | NVIDIA NVML (comes with the driver) |
+| GPU temperature, clock, fan, usage | Windows (as in Task Manager; needs a driver that reports a temperature) |
 | CPU temperature (AMD Ryzen) | [PawnIO](https://github.com/namazso/PawnIO) driver, see below |
 | CPU fan | Not yet (it sits on the motherboard's Super I/O chip). Hidden on the overlay. |
 

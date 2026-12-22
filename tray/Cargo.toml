@@ -4,10 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = "0.38.1"
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-winit = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "wayland", "x11"] }
 gigabyte-monitor-control = { version = "0.1.0", path = ".." }
 raw-window-handle = "0.6.2"
+softbuffer = "0.4.8"
 tray-icon = "0.28.0"
+winit = "0.30.13"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Wdk_Graphics_Direct3D", "Win32_Devices_Display", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
