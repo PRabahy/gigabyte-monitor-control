@@ -119,12 +119,12 @@ off, since its figures would freeze, and the next start turns it back on.
 | CPU usage, CPU clock | Windows performance counters (same as Task Manager) |
 | GPU temperature, clock, fan, usage | Windows (as in Task Manager; needs a driver that reports a temperature) |
 | CPU temperature (AMD Ryzen) | [PawnIO](https://github.com/namazso/PawnIO) driver, see below |
-| CPU fan | Not yet (it sits on the motherboard's Super I/O chip). Hidden on the overlay. |
+| CPU fan (some Gigabyte motherboards) | PawnIO as well, see below |
 
 AMD and Intel GPUs should work the same way but haven't been tried. Intel CPU temperatures aren't
 read yet. The overlay hides whatever this PC can't report.
 
-**CPU temperature needs PawnIO and admin rights.** Windows only exposes CPU temperature sensors
+**CPU temperature and fan speed need PawnIO and admin rights.** Windows only exposes these sensors
 through a kernel driver. This app uses [PawnIO](https://github.com/namazso/PawnIO), the
 open-source signed driver that LibreHardwareMonitor, Fan Control and OpenRGB moved to after
 Windows Defender began blocking the old WinRing0 driver.
@@ -135,10 +135,16 @@ Windows Defender began blocking the old WinRing0 driver.
 2. Run the tray app as administrator (the install script above does this at every logon).
    PawnIO only lets administrators use it.
 
-Without either, everything else still works and the panel says why CPU temperature is missing.
+Without either, everything else still works and the panel says why they are missing.
 The app talks to PawnIO through its documented library and loads the official signed
 `AMDFamily17` module (LGPL-2.1, bundled in [`tray/assets/pawnio`](tray/assets/pawnio)) to read
 the Ryzen temperature register, the same one Linux's `k10temp` driver reads.
+
+**CPU fan speed** comes from the motherboard's sensor chip, through PawnIO's `LpcIO` module. Only
+Gigabyte boards with an ITE IT8686E chip are supported so far (tested on a B450M DS3H); it shows the
+fan on the `CPU_FAN` header. That chip also controls the fans. The app never changes those settings:
+it only writes what it takes to select what to read, and a test checks that. It takes turns with
+other monitoring tools through the lock they share.
 
 ### Safety
 
@@ -163,7 +169,7 @@ the Ryzen temperature register, the same one Linux's `k10temp` driver reads.
 | `src/main.rs` | The `gigactl` CLI |
 | `tray/` | The Windows tray app (egui) |
 | `scripts/install-windows.ps1` | Installs the tray app and its elevated logon task |
-| `tray/assets/pawnio/` | The signed PawnIO module for AMD CPUs (LGPL-2.1), with provenance |
+| `tray/assets/pawnio/` | The signed PawnIO modules (LGPL-2.1), with provenance |
 | `docs/` | Protocol spec and raw research output |
 | `research/powershell/` | The original PowerShell probes used to confirm the protocol |
 

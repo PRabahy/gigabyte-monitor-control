@@ -4,7 +4,7 @@ Installs the Gigabyte Monitor Control tray app and starts it at logon as adminis
 without a UAC prompt at each login.
 
 .DESCRIPTION
-CPU temperature comes through the PawnIO driver, which only administrators may use, so the tray
+CPU temperature and fan speed come through the PawnIO driver, which only administrators may use, so the tray
 app has to run elevated. A UAC prompt at every login would be annoying, so this script:
 
 1. Copies the app to "C:\Program Files\Gigabyte Monitor Control". An elevated task must only run

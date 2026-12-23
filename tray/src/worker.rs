@@ -124,7 +124,7 @@ impl Feed {
             }
         }
         self.ready = true;
-        send(Event::Feed { on: true, stats: available, note: self.sensors.cpu_temp_note.clone() });
+        send(Event::Feed { on: true, stats: available, note: self.sensors.note.clone() });
         Ok(())
     }
 }

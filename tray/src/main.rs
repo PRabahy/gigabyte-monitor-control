@@ -3,12 +3,16 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
+mod cpufan;
 mod cputemp;
 mod display;
 mod icon;
 mod instance;
 mod nightlight;
 mod nightpanel;
+#[cfg(windows)]
+mod pawnio;
 mod raster;
 mod sensors;
 mod shell;
@@ -90,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--print-sensors") {
         let mut s = sensors::Sensors::new();
         println!("available: {:?}", s.available());
-        if let Some(note) = &s.cpu_temp_note {
+        if let Some(note) = &s.note {
             println!("{note}");
         }
         for _ in 0..3 {
@@ -104,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    // The app may run as administrator (for CPU temperature), so never load DLLs from PATH or
+    // The app may run as administrator (for CPU temperature and fan speed), so never load DLLs from PATH or
     // the working directory: only the app's folder, System32 and explicit full paths.
     #[cfg(windows)]
     unsafe {
@@ -700,8 +704,9 @@ impl App {
         }
         if self.feed {
             self.steps(ui, "dashboard-location", "Position", |i| if i == 0 { "Top".into() } else { "Bottom".into() });
-            ui.label("");
-            ui.weak(stats_line(&self.readings, &self.feed_stats));
+            let (names, figures) = stats_text(&self.readings, &self.feed_stats);
+            ui.weak(names);
+            ui.weak(figures);
             ui.end_row();
             if let Some(note) = &self.feed_note {
                 ui.label("");
@@ -712,10 +717,11 @@ impl App {
     }
 }
 
-/// "CPU 12% 3.7 GHz · GPU 43 °C 4% 210 MHz 0 RPM"
-fn stats_line(readings: &[(Stat, Option<i32>)], stats: &[Stat]) -> String {
+/// "CPU" with "45 °C 12% 3.7 GHz 1885 RPM", and the GPU on the next line of both.
+fn stats_text(readings: &[(Stat, Option<i32>)], stats: &[Stat]) -> (String, String) {
     if readings.is_empty() {
-        return if stats.is_empty() { "Starting…".into() } else { "Waiting for the first reading…".into() };
+        let wait = if stats.is_empty() { "Starting…" } else { "Waiting for the first reading…" };
+        return (String::new(), wait.into());
     }
     let get = |s: Stat| readings.iter().find(|(r, _)| *r == s).and_then(|(_, v)| *v);
     let mut cpu = Vec::new();
@@ -726,7 +732,10 @@ fn stats_line(readings: &[(Stat, Option<i32>)], stats: &[Stat]) -> String {
         cpu.push(format!("{v}%"));
     }
     if let Some(v) = get(Stat::CpuClock) {
-        cpu.push(format!("{:.1} GHz", v as f32 / 1000.0));
+        cpu.push(clock(v));
+    }
+    if let Some(v) = get(Stat::CpuFan) {
+        cpu.push(format!("{v} RPM"));
     }
     let mut gpu = Vec::new();
     if let Some(v) = get(Stat::GpuTemp) {
@@ -736,19 +745,18 @@ fn stats_line(readings: &[(Stat, Option<i32>)], stats: &[Stat]) -> String {
         gpu.push(format!("{v}%"));
     }
     if let Some(v) = get(Stat::GpuClock) {
-        gpu.push(format!("{v} MHz"));
+        gpu.push(clock(v));
     }
     if let Some(v) = get(Stat::GpuFan) {
         gpu.push(format!("{v} RPM"));
     }
-    let mut parts = Vec::new();
-    if !cpu.is_empty() {
-        parts.push(format!("CPU {}", cpu.join(" ")));
-    }
-    if !gpu.is_empty() {
-        parts.push(format!("GPU {}", gpu.join(" ")));
-    }
-    parts.join("\n")
+    let (names, figures): (Vec<_>, Vec<_>) =
+        [("CPU", cpu.join(" ")), ("GPU", gpu.join(" "))].into_iter().filter(|(_, f)| !f.is_empty()).unzip();
+    (names.join("\n"), figures.join("\n"))
+}
+
+fn clock(mhz: i32) -> String {
+    if mhz < 1000 { format!("{mhz} MHz") } else { format!("{:.1} GHz", mhz as f32 / 1000.0) }
 }
 
 fn pretty(s: &str) -> String {
@@ -857,6 +865,36 @@ mod tests {
             let frame = egui::Frame::popup(ui.style()).total_margin().sum().x;
             let width = text.size().x + frame;
             assert!(width <= PANEL_SIZE[0], "{width} points wide");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Nor do the PC stats, next to the widest label of the panel.
+    #[test]
+    fn the_pc_stats_fit_the_panel() {
+        let readings = [
+            (Stat::CpuTemp, Some(100)),
+            (Stat::CpuUsage, Some(100)),
+            (Stat::CpuClock, Some(5700)),
+            (Stat::CpuFan, Some(4999)),
+            (Stat::GpuTemp, Some(100)),
+            (Stat::GpuUsage, Some(100)),
+            (Stat::GpuClock, Some(999)),
+            (Stat::GpuFan, Some(4999)),
+        ];
+        let (names, figures) = stats_text(&readings, &[]);
+        assert_eq!(names, "CPU\nGPU");
+        assert_eq!(figures, "100 °C 100% 5.7 GHz 4999 RPM\n100 °C 100% 999 MHz 4999 RPM");
+        assert_eq!(clock(2999), "3.0 GHz");
+        assert_eq!(stats_text(&readings[..2], &[]), ("CPU".into(), "100 °C 100%".into()));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let width = |s: &str| ui.painter().layout_no_wrap(s.into(), font.clone(), egui::Color32::BLACK).size().x;
+            let frame = egui::Frame::central_panel(ui.style()).total_margin().sum().x;
+            let width = frame + width("PC stats on monitor").max(width("Refresh rate overlay")) + 12.0 + width(&figures);
+            assert!(width <= PANEL_SIZE[0], "{width} points wide");
+            println!("{width} points wide");
         });
         out.textures_delta.clear();
     }

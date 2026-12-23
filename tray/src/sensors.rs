@@ -5,7 +5,7 @@
 //!   Manager gets them. (NVIDIA's own library, NVML, takes some 20 MB of memory.)
 //! * CPU temperature: AMD Ryzen through the PawnIO driver, when installed and the app runs as
 //!   administrator (see `cputemp`).
-//! * CPU fan: not read yet (it sits on the motherboard's Super I/O chip).
+//! * CPU fan: some Gigabyte motherboards, through PawnIO as well (see `cpufan`).
 
 use gigabyte_monitor_control::dashboard::Stat;
 
@@ -17,23 +17,24 @@ pub struct Sensors {
     gpu: Option<imp::Gpu>,
     #[cfg(windows)]
     cpu_temp: Option<crate::cputemp::CpuTemp>,
-    /// Why CPU temperature is unavailable, for the UI.
-    pub cpu_temp_note: Option<String>,
+    #[cfg(windows)]
+    cpu_fan: Option<crate::cpufan::CpuFan>,
+    /// Why CPU temperature or fan speed is unavailable, for the UI.
+    pub note: Option<String>,
 }
 
 impl Sensors {
     pub fn new() -> Self {
         #[cfg(windows)]
         {
-            let (cpu_temp, cpu_temp_note) = match crate::cputemp::CpuTemp::open() {
-                Ok(t) => (Some(t), None),
-                Err(why) => (None, Some(why)),
-            };
-            Self { pdh: imp::Pdh::new(), gpu: imp::Gpu::new(), cpu_temp, cpu_temp_note }
+            let cpu_temp = crate::cputemp::CpuTemp::open();
+            let cpu_fan = crate::cpufan::CpuFan::open();
+            let note = note(cpu_temp.as_ref().err(), cpu_fan.as_ref().err());
+            Self { pdh: imp::Pdh::new(), gpu: imp::Gpu::new(), cpu_temp: cpu_temp.ok(), cpu_fan: cpu_fan.ok(), note }
         }
         #[cfg(not(windows))]
         {
-            Self { cpu_temp_note: Some("CPU temperature: Windows only so far".into()) }
+            Self { note: note(Some(&"Windows only so far".into()), None) }
         }
     }
 
@@ -47,6 +48,9 @@ impl Sensors {
             }
             if self.cpu_temp.is_some() {
                 v.push(Stat::CpuTemp);
+            }
+            if self.cpu_fan.is_some() {
+                v.push(Stat::CpuFan);
             }
             if self.gpu.is_some() {
                 v.extend([Stat::GpuTemp, Stat::GpuClock, Stat::GpuFan, Stat::GpuUsage]);
@@ -68,6 +72,9 @@ impl Sensors {
             if let Some(t) = self.cpu_temp.as_ref() {
                 out.push((Stat::CpuTemp, t.read().map(|c| c.round() as i32)));
             }
+            if let Some(f) = self.cpu_fan.as_ref() {
+                out.push((Stat::CpuFan, f.read()));
+            }
             if let Some(g) = self.gpu.as_mut() {
                 let r = g.sample();
                 out.push((Stat::GpuTemp, r.temperature));
@@ -77,6 +84,17 @@ impl Sensors {
             }
         }
         out
+    }
+}
+
+/// One text for what is missing and why.
+fn note(temperature: Option<&String>, fan: Option<&String>) -> Option<String> {
+    match (temperature, fan) {
+        (Some(t), Some(f)) if t == f => Some(format!("CPU temperature and fan: {t}")),
+        (Some(t), Some(f)) => Some(format!("CPU temperature: {t}\nCPU fan: {f}")),
+        (Some(t), None) => Some(format!("CPU temperature: {t}")),
+        (None, Some(f)) => Some(format!("CPU fan: {f}")),
+        (None, None) => None,
     }
 }
 
@@ -292,5 +310,19 @@ mod imp {
             assert_eq!(usage(&[1, 2], &[1], 1000), None);
             assert_eq!(usage(&[1], &[2], 0), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::note;
+
+    #[test]
+    fn says_what_is_missing_once_per_reason() {
+        let (a, b) = ("PawnIO is not installed".to_string(), "not supported".to_string());
+        assert_eq!(note(None, None), None);
+        assert_eq!(note(Some(&a), Some(&a)).unwrap(), "CPU temperature and fan: PawnIO is not installed");
+        assert_eq!(note(Some(&a), Some(&b)).unwrap(), "CPU temperature: PawnIO is not installed\nCPU fan: not supported");
+        assert_eq!(note(None, Some(&b)).unwrap(), "CPU fan: not supported");
     }
 }

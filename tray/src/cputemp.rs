@@ -1,11 +1,7 @@
 //! AMD Ryzen (Zen, family 17h–1Ah) CPU temperature through the PawnIO driver.
 //!
-//! PawnIO (<https://github.com/namazso/PawnIO>) is a signed driver that runs small signed modules.
 //! We load the official `AMDFamily17` module (bundled in `assets/pawnio`) and call its
 //! `ioctl_read_smn` to read the SMU temperature register, the same one Linux's `k10temp` reads.
-//!
-//! PawnIO only lets SYSTEM and Administrators open it, so this works only when the app runs
-//! elevated. Otherwise [`CpuTemp::open`] explains why it is unavailable.
 
 /// SMN address of THM_TCON_CUR_TMP.
 pub const ZEN_REPORTED_TEMP_CTRL: u32 = 0x0005_9800;
@@ -61,68 +57,15 @@ pub use imp::CpuTemp;
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    use crate::pawnio::{BusLock, Module};
 
     static MODULE: &[u8] = include_bytes!("../assets/pawnio/AMDFamily17.bin");
-    const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
-
-    type Open = unsafe extern "system" fn(*mut HANDLE) -> i32;
-    type Load = unsafe extern "system" fn(HANDLE, *const u8, usize) -> i32;
-    type Execute =
-        unsafe extern "system" fn(HANDLE, *const u8, *const u64, usize, *mut u64, usize, *mut usize) -> i32;
-    type Close = unsafe extern "system" fn(HANDLE) -> i32;
 
     pub struct CpuTemp {
-        handle: HANDLE,
-        execute: Execute,
-        close: Close,
+        module: Module,
         /// Shared with other hardware tools so SMN index/data accesses don't interleave.
-        pci_mutex: HANDLE,
+        pci: Option<BusLock>,
         offset: f32,
-    }
-
-    // Only used from the monitor worker thread.
-    unsafe impl Send for CpuTemp {}
-
-    impl Drop for CpuTemp {
-        fn drop(&mut self) {
-            unsafe {
-                (self.close)(self.handle);
-                if !self.pci_mutex.is_null() {
-                    CloseHandle(self.pci_mutex);
-                }
-            }
-        }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// PawnIO's install folder, from its uninstall key as its documentation says. No fallback to
-    /// environment variables: the app may run elevated, and a user can change those.
-    fn install_dir() -> Option<String> {
-        let mut buf = [0u16; 520];
-        let mut size = (buf.len() * 2) as u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO").as_ptr(),
-                wide("InstallLocation").as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut size,
-            )
-        } == 0;
-        if !ok {
-            return None;
-        }
-        let n = (size as usize / 2).saturating_sub(1);
-        Some(String::from_utf16_lossy(&buf[..n]))
     }
 
     impl CpuTemp {
@@ -130,75 +73,23 @@ mod imp {
         pub fn open() -> Result<Self, String> {
             let brand = cpu_brand();
             if !brand.starts_with("AMD") {
-                return Err("CPU temperature: only AMD Ryzen is supported so far".into());
+                return Err("only AMD Ryzen is supported so far".into());
             }
-            let dir = install_dir().ok_or("CPU temperature: PawnIO is not installed")?;
-            let path = format!(r"{}\PawnIOLib.dll", dir.trim_end_matches('\\'));
-            unsafe {
-                let lib = LoadLibraryW(wide(&path).as_ptr());
-                if lib.is_null() {
-                    return Err("CPU temperature: PawnIO is not installed".into());
-                }
-                macro_rules! sym {
-                    ($name:literal, $t:ty) => {
-                        GetProcAddress(lib, concat!($name, "\0").as_ptr())
-                            .map(|f| std::mem::transmute::<_, $t>(f))
-                            .ok_or(concat!("CPU temperature: PawnIOLib has no ", $name))?
-                    };
-                }
-                let open = sym!("pawnio_open", Open);
-                let load = sym!("pawnio_load", Load);
-                let execute = sym!("pawnio_execute", Execute);
-                let close = sym!("pawnio_close", Close);
-
-                let mut handle: HANDLE = std::ptr::null_mut();
-                let hr = open(&mut handle);
-                if hr == E_ACCESSDENIED {
-                    return Err("CPU temperature: needs the app to run as administrator".into());
-                }
-                if hr < 0 {
-                    return Err(format!("CPU temperature: PawnIO open failed ({hr:#010x})"));
-                }
-                let hr = load(handle, MODULE.as_ptr(), MODULE.len());
-                if hr < 0 {
-                    close(handle);
-                    return Err(format!("CPU temperature: this CPU is not supported ({hr:#010x})"));
-                }
-                let pci_mutex = CreateMutexW(std::ptr::null(), 0, wide(r"Global\Access_PCI").as_ptr());
-                let t = Self { handle, execute, close, pci_mutex, offset: tctl_offset(&brand) };
-                // Prove it works now rather than at the first dashboard round.
-                t.read().ok_or("CPU temperature: the read failed")?;
-                Ok(t)
-            }
+            let t = Self {
+                module: Module::load(MODULE)?,
+                pci: BusLock::new(r"Global\Access_PCI"),
+                offset: tctl_offset(&brand),
+            };
+            // Prove it works now rather than at the first dashboard round.
+            t.read().ok_or("the read failed")?;
+            Ok(t)
         }
 
         fn read_smn(&self, addr: u32) -> Option<u32> {
-            let input = [addr as u64];
-            let mut out = [0u64; 1];
-            let mut n = 0usize;
-            unsafe {
-                let locked = if self.pci_mutex.is_null() {
-                    false
-                } else {
-                    let w = WaitForSingleObject(self.pci_mutex, 100);
-                    if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
-                        return None; // someone else holds the PCI bus; skip this round
-                    }
-                    true
-                };
-                let hr = (self.execute)(
-                    self.handle,
-                    c"ioctl_read_smn".as_ptr().cast(),
-                    input.as_ptr(),
-                    1,
-                    out.as_mut_ptr(),
-                    1,
-                    &mut n,
-                );
-                if locked {
-                    ReleaseMutex(self.pci_mutex);
-                }
-                (hr >= 0 && n == 1).then_some(out[0] as u32)
+            let read = || self.module.call(c"ioctl_read_smn", &[addr as u64]).map(|[v]| v as u32);
+            match &self.pci {
+                Some(lock) => lock.with(read).flatten(), // `None` if someone else holds the bus: skip this round
+                None => read(),
             }
         }
 
